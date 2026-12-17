@@ -5,6 +5,8 @@
 
 > 快速定位所有定制点：前端搜 `UPDATER_ENABLED`、`startup.loading`、`browserStorageScopeSuffix` 和注释 `nuwax`，Rust 侧搜 `nuwax`。
 > 最近的差异核验：2026-10-29（合并官方 1227 提交至 v0.6.61 之后，逐文件核对 diff = 12 条定制）。
+> 上游基线：`main` = v0.6.61（`f9f7dfed4`）。2026-12-17 做过一次合并预演（官方 main `afd7237a5`，领先 1553 提交），
+> 结果与待办见文末「下次合并预判」。
 
 ## 差异总览
 
@@ -13,14 +15,14 @@
 | 1 | 屏蔽工具栏「检查更新」入口 | `apps/desktop/src/components/layout/AppToolbar.vue` | `const UPDATER_ENABLED = false` 门控（**不删官方代码**） |
 | 2 | 删除工具栏主题切换按钮 | 同上 + `settingsStore.ts` + `settingsSearch.ts` | 整段删除 |
 | 3 | 删除工具栏 GitHub 图标 | 同上 | 整段删除 |
-| 4 | 「设置 → 关于我们」裁剪 + 改名「版本信息」 | `apps/desktop/src/components/editor/EditorSettingsDialog.vue` + 11 个 locale | 删除社区链接卡片组；`aboutTab` 全语言改为"版本信息"语义 |
+| 4 | 「设置 → 关于我们」裁剪 + 改名「版本信息」 | `apps/desktop/src/components/editor/EditorSettingsDialog.vue` + 14 个 locale（改 13 个，`ja` 本就符合未动） | 删除社区链接卡片组；`aboutTab` 全语言改为"版本信息"语义 |
 | 5 | 应用更新提醒默认关闭 | `apps/desktop/src/stores/settingsStore.ts` | 默认值 true → false |
 | 6 | PG 本地免密登录（unix socket） | `crates/dbx-core/src/local_pg.rs` 等 5 处 | 新增模块 + 启动钩子 |
 | 7 | Docker 构建加固 | `deploy/Dockerfile` | pip 镜像重试 + amd64 交叉库 |
 | 8 | 启动 loading 文案（「正在启动 DBX…」） | `apps/desktop/src/StartupGate.vue` | label 用 `startup.loading` 替代 `migration.checking`（连续加载方案已上游化） |
 | 9 | 删除「插件中心」入口（2026-09-28） | `AppToolbar.vue` + `settingsStore.ts` + `settingsSearch.ts` + `App.vue` | 删按钮/菜单项/设置开关；插件系统本身保留 |
 | 10 | 删除「隧道维护」设置 tab（2026-09-28） | `EditorSettingsDialog.vue` + `settingsSearch.ts` | 删导航项 + tab 内容 + 搜索条目 |
-| 11 | 删除「更新管理」设置 tab（2026-09-28） | `EditorSettingsDialog.vue` + `settingsSearch.ts` | 删导航项 + tab 区块 + 搜索条目；更新设置字段/逻辑保留 |
+| 11 | 删除「更新管理」设置 tab（2026-09-28） | `EditorSettingsDialog.vue` + `settingsSearch.ts` | 删导航项 + tab 区块 + 搜索条目；更新设置字段/逻辑保留；`updates` 深链改道「版本信息」（2026-10-29） |
 | 12 | 浏览器存储按挂载路径隔离工作台（2026-09-29） | `workspaceStorageScope.ts`（新）+ 3 个存储模块 | IndexedDB 库名/localStorage 兜底前缀追加 `browserStorageScopeSuffix()` 后缀 |
 
 ---
@@ -55,7 +57,11 @@ const UPDATER_ENABLED = false;
 - `settingsStore.ts`：`ToolbarItems` 的 `theme`/`github` 字段（类型、默认值、normalize 三处）
 - `settingsSearch.ts`：`ToolbarVisibilityItemKey` 类型和 `TOOLBAR_VISIBILITY_ITEMS` 列表中的两项
 
-**保留**：App.vue 中 Welcome 页的 `@open-github` 绑定属于另一组件，不动。官方新增的 `alwaysOnTop` 工具栏项**保留**。
+**保留**：App.vue 中 Welcome 页（`WelcomeScreen`）的 `@open-github` 绑定属于另一组件，不动。官方新增的 `alwaysOnTop` 工具栏项**保留**。
+**刻意不删的死绑定**（2026-12-17 评审补记）：App.vue 里 `<AppToolbar>` 上的 `:is-dark` / `:theme-mode` / `@set-theme-mode` /
+`@open-github` 原样保留——AppToolbar 已不声明这些 props/emits，它们成为透传到工具栏根 `div` 的无害属性/监听器
+（单根组件、未关 `inheritAttrs`，vue-tsc 不报）。不删是为了少碰官方行，合并时无需处理。
+
 `useToast` 导入已随主题按钮一并删除——指 `AppToolbar.vue` 的导入（官方当时唯一 `toast(` 用法即主题按钮；
 App.vue 自身的 `useToast` 保留且大量在用）；官方若新增别的 toast 用法则恢复，见第 8 条附带注意。
 「外观 → 工具栏」可见性开关列表（`TOOLBAR_VISIBILITY_ITEMS` / `ToolbarVisibilityItemKey`）中官方的
@@ -75,6 +81,8 @@ App.vue 自身的 `useToast` 保留且大量在用）；官方若新增别的 to
 「バージョン情報」未动）。2026-10-29 官方新增 id/pl/th 三语言，已同步改名（Informasi Versi / Informacje o wersji / ข้อมูลเวอร์ชัน）——
 此后 locale 总数 14，官方再添新语言时需同步补改名。设置搜索分类标签复用同一 key 自动跟随。
 官方若调整各语言 aboutTab 文案，合并时取 main 后需重套。
+**下次合并待办**（2026-12-17 预演）：官方已新增法语 `fr.ts`（`aboutTab: "À propos"`，未改），合并后是 15 个 locale，需补改名。
+13 个已改语言的 `aboutTab` 行都会冲突——官方紧挨着它插了新键（如 `webCaptcha*`），取 main 后重套一行即可。
 
 ## 5. 应用更新提醒默认关闭
 
@@ -94,6 +102,10 @@ autoUpdateApp: false,
 仅存过旧字段 `true`、未单独持久化 `autoUpdateApp`/`autoDownloadUpdates` 的实例会回落到默认值——fork 默认 `false`，
 此类实例升级后应用更新提醒被动关闭（更新 tab 已删，无 UI 可再开）。这是官方别名语义与 fork 默认值的叠加结果，
 自部署场景本就应关，接受该行为。
+**合并注意**（2026-12-17 评审补记）：normalize 的输出会把 `updateNotificationsEnabled` 回写为 `autoUpdateApp`
+（fork 即 `false`）并随设置整体持久化，之后的加载里官方的 `legacyUpdateOptOut`（`updateNotificationsEnabled === false`）
+恒为 true。官方若再按 `legacyUpdateOptOut ? false : DEFAULT` 的模式新增组件更新开关，fork 用户会被动默认关闭，
+与"组件更新默认全开"不符——合并后 grep `legacyUpdateOptOut` 核对一遍。
 
 ## 6. PG 本地免密登录（unix socket）
 
@@ -149,6 +161,10 @@ Config::from_str 解析断言，含 TCP `#` 与 verify-full→require+主机名�
 **合并注意**：LinuxMirrors 脚本块插在 `FROM rust:1-bookworm` 的 WORKDIR/ARG 之后、
 官方第一条 apt 之前；runtime 阶段脚本块替换官方 `apt-get update && install` 的首行。
 官方若重构这两个 FROM 块，按"脚本紧跟 FROM、官方 apt 原样接续"重套。
+**冗余差异，待删**（2026-12-17 评审发现）：预编译层还有一行
+`mkdir -p crates/dbx-sqlite-worker/src && echo 'fn main() {}' > crates/dbx-sqlite-worker/src/main.rs`
+（`3a0b88a13`，2026-09-13 引入）。官方 `bc0043183`（2026-09-18）已在同一层用循环等价覆盖，这行现在纯属重复，
+下次动 Dockerfile 时删除（删掉后本条即消失，无需保留）。
 
 ## 8. 启动屏文案（「正在启动 DBX…」）
 
@@ -223,6 +239,9 @@ web 模式不可见；官方若放开该条件，此入口会复活插件市场�
   `settingsTabsWithApplyFooter` 中的 "updates"
 - `settingsSearch.ts`：6 条 `category: "updates"` 搜索条目 + `SETTINGS_CATEGORIES`
   数组项（`SettingsCategory` 类型成员保留，同 tunnels）
+- `settingsSearch.ts`：`resolveSettingsCategory` 增加一行 `if (initialTab === "updates") return "about"`——
+  已删 tab 的历史深链/外部导航（`openSettings('updates')`）改道到「版本信息」页，而不是像 tunnels 那样回落「外观」
+  （`7ce5a28f3`，2026-10-29 合并 v0.6.61 时引入；2026-12-17 评审补记，对应测试见「测试适配点」）
 
 **刻意保留的死代码（减少合并冲突）**：`else if (tab === "updates")` 重置分支、
 `editAutoUpdateApp` 等脚本状态、`check-updates` emit、相关 props、settingsStore 的
@@ -274,6 +293,10 @@ localStorage 直存键，同类同浏览器共享（100+ 调用点，刻意不�
 **合并注意**：官方对这三个模块的重构若改到库名常量，保持"基础名 + `browserStorageScopeSuffix()`"
 的形态重套即可；`queryStore.database-open.spec` 等官方测试不需要任何适配。此问题为通用
 子路径反代部署问题，适合后续 PR 上游化。
+**下次合并待办**（2026-12-17 预演）：上游已重写 `browserAppStateStorage.ts`（书签/折叠持久化、版本化兜底），
+fork 侧的 `scopedDbName()` / `fallbackKey()` 要重套，且上游**新增的两组 localStorage 键前缀同样要加后缀**：
+`dbx-app-state-versioned:`（`VERSIONED_LOCAL_STORAGE_PREFIX`）与 `dbx-app-state-updates:`（`pendingUpdatesKey`）。
+不加的话，同源多工作台会共享版本化兜底条目和待写入队列。上游未新增 IndexedDB 库（仍只有这 3 个）。
 
 **测试**：`lib/backend/__tests__/workspaceStorageScope.spec.ts`（后缀推导 + 存储路由 +
 根路径字节兼容）。验证方式：本地起两个 dbx-web 后端 + 20 行 node 路径代理
@@ -295,9 +318,13 @@ localStorage 直存键，同类同浏览器共享（100+ 调用点，刻意不�
 
 官方测试会断言被我们删掉的内容，以下文件在合并后需要人工核对/适配：
 
+> 2026-12-17 预演：官方 main 已删除 `settingsSearchCoverage.spec.ts`、`AppToolbar.updateEntry.spec.ts`、
+> `AlwaysOnTopVisibilitySync.spec.ts`、`settingsStore.spec.ts` 四个文件（merge-tree 报 modify/delete）。
+> 下次合并接受删除即可，合并后本表只剩 `settingsSearch.spec.ts` 和 `packages/app-tests/settingsStore.test.ts` 两行。
+
 | 文件 | 适配 |
 |------|------|
-| `apps/desktop/src/lib/settings/__tests__/settingsSearch.spec.ts` | webKeys 断言改为 `not.toContain("theme")` / `not.toContain("github")`；官方 tunnels 条目 keyword 搜索用例（it.each）改用 backups 条目的 keywordKeys（2026-10-29） |
+| `apps/desktop/src/lib/settings/__tests__/settingsSearch.spec.ts` | webKeys 断言改为 `not.toContain("theme")` / `not.toContain("github")`；官方 tunnels 条目 keyword 搜索用例（it.each）改用 backups 条目的 keywordKeys（2026-10-29）；新增 `maps retired settings tabs to their surviving homes`，断言 `resolveSettingsCategory("updates")` 为 `"about"`（2026-10-29，对应第 11 条） |
 | `apps/desktop/src/lib/settings/__tests__/settingsSearchCoverage.spec.ts` | 嵌套设置表单覆盖断言移除 `TunnelProfileManager.vue`（tunnels tab 已删，2026-10-29 新增） |
 | `apps/desktop/src/components/layout/__tests__/AppToolbar.updateEntry.spec.ts` | 官方新 spec 断言更新入口渲染（checkUpdates 开启时）；fork 侧反转为断言入口被 UPDATER_ENABLED 门控隐藏（2026-10-29 新增） |
 | `apps/desktop/src/components/layout/__tests__/AlwaysOnTopVisibilitySync.spec.ts` | 无关字段哨兵从 `toolbarItems.github` 换成 `toolbarItems.checkUpdates` |
@@ -306,15 +333,21 @@ localStorage 直存键，同类同浏览器共享（100+ 调用点，刻意不�
 
 ## 合并官方 main 的流程
 
-1. `git merge-tree --write-tree --name-only test main` 预判冲突（通常集中在 AppToolbar.vue 等上表文件）
-2. 冲突块先取 main 侧还原官方逻辑，再重套本文档 1–5 条差异
+1. 先确认本地 `main` 已快进到 `origin/main`（`origin/main` 跟随官方 main；2026-12-17 时本地 `main` 仍停在
+   v0.6.61，直接比会拿旧基线），再 `git merge-tree --write-tree --name-only test main` 预判冲突
+   （通常集中在 AppToolbar.vue 等上表文件；最近一次预演见文末「下次合并预判」）
+2. 冲突块先取 main 侧还原官方逻辑，再重套本文档 1–12 条差异
 3. 验证：
    ```bash
    pnpm install --frozen-lockfile
    pnpm exec vue-tsc --noEmit -p apps/desktop/tsconfig.json   # 必须从仓库根目录跑
    pnpm exec vitest run
    cargo check -p dbx-web -p dbx-core
-   cargo nextest run -p dbx-core -p dbx-types -p dbx-drivers local_pg socket
+   # 覆盖第 6 条的全部回归测试。旧的 `-p dbx-core -p dbx-types -p dbx-drivers local_pg socket` 跑不到
+   # 名字不含 local_pg/socket 的 4 个 TCP/归一化用例，也跑不到 dbx-driver-postgres 的
+   # generated_pg_urls_parse_with_tokio_postgres（包不在 -p 列表、名字也不匹配）
+   cargo nextest run -p dbx-core -p dbx-types -p dbx-driver-postgres \
+     -E 'test(local_pg) | test(socket) | test(postgres_url_params) | test(postgres_tcp) | test(generated_pg_urls)'
    cargo nextest run -p dbx-web
    ```
 4. 全量 vitest 中 `queryStore.*`/`connectionStore.timeout` 等 ~10s 超时用例在本机负载高时会偶发超时，单独重跑即可判定
@@ -325,6 +358,40 @@ localStorage 直存键，同类同浏览器共享（100+ 调用点，刻意不�
 另：2026-10-29 起官方 dbx-web 测试二进制变大（链接器报 `__eh_frame section too large`），
 `routes::connection` 的 sqlite 加密用例在默认测试线程栈下会 stack overflow（SIGABRT），
 本机跑 `cargo nextest run -p dbx-web` 需前置 `RUST_MIN_STACK=33554432`（32MB）。
+
+## 下次合并预判（2026-12-17，基线 v0.6.61 → 官方 main `afd7237a5`）
+
+用隔离的 shared clone 取回官方 main（领先 1553 提交，最新 release v0.6.83）后跑 `git merge-tree`。只做文本合并，
+**没有编译、没有跑测试**，实际合并后仍按上面流程验证。合并完成后删除本节。
+
+**冲突 22 个文件**（fork 改动的 37 个里）：
+
+| 文件 | 冲突 | 对应条目 | 处理 |
+|------|------|---------|------|
+| `AppToolbar.vue` | 10 块 | 1 / 2 / 3 / 9 | 上游大改：`toolbarKey` / `data-toolbar-item` 新机制、工作区窗口重命名 props、新增"书签"入口（`open-bookmarks`，保留）。更新门控的新位置是 `toolbarKey === 'checkUpdates' && showToolbarUpdateEntry`；上游侧仍有主题/GitHub 按钮和 `data-toolbar-item="pluginCenter"` 按钮组，按原样重删 |
+| `EditorSettingsDialog.vue` | 5 块 | 4 / 11 | 更新 tab 上游在活跃开发（#16630 状态展示、新增 `onUpdateChannelChange`）：`ChangelogPanel` 导入、`hasAnyUpdate`、`onUpdateDownloadSourceChange`、整个 updates section 四处保持删除。「关于」的社区卡片块与上游改动相邻而冲突（上游侧仍是整块卡片），同样整块删。导航项与 tunnels section 自动合并干净 |
+| `browserAppStateStorage.ts` | 4 块 | 12 | 见第 12 条「下次合并待办」 |
+| `settingsSearch.ts` | 3 块 | 2 / 3 / 9 / 10 / 11 | `ToolbarVisibilityItemKey` 类型行、tunnels 条目、updates 条目上游都改过，保持删除；`updates → about` 那行不冲突 |
+| `settingsSearch.spec.ts` | 1 块 | 测试适配 | tunnels 的 `it.each`，保持换用 backups 条目 |
+| 13 个 locale | 各 1 块 | 4 | 见第 4 条 |
+| 4 个 spec | modify/delete | 测试适配 | 官方已删除，接受删除 |
+
+**自动合并干净的 8 个**：`App.vue`、`settingsStore.ts`、`lib.rs`、`postgres.rs`、`connection.rs`、`main.rs`、`Dockerfile`、
+`packages/app-tests/settingsStore.test.ts`。合并结果逐个看过：
+
+- `settingsStore.ts`：三个应用更新默认值 `false`、组件更新 `true` 都在，官方新增的断言与之兼容
+- `main.rs`：钩子位置未变。`postgres.rs`：两处 TLS 包装都在，上游没有新增未包装的 `NoticeCapturingConnect` 调用点
+- `Dockerfile`：fork 的层完好，上游只在 frontend 阶段多了一行 `COPY patches/ patches/`（第 7 条的冗余行仍在）
+- 上游没有其它代码引用 fork 删掉的 `toolbarItems.pluginCenter` / `theme` / `github`（`AppToolbar.vue` 除外），
+  也没有新测试断言被删内容。上游未新增插件中心入口（`activate-plugin-center`、`OPEN_PLUGIN_SETTINGS` 在 v0.6.61 已存在）
+
+**合并时的待办清单**：
+
+1. `fr.ts` 补 `aboutTab` 改名（第 4 条）
+2. `browserAppStateStorage.ts` 的 `dbx-app-state-versioned:` / `dbx-app-state-updates:` 两组前缀加后缀（第 12 条）
+3. 接受 4 个 spec 的删除，「测试适配点」表同步减到两行
+4. AppToolbar 的 3 处 `UPDATER_ENABLED` 门控、主题/GitHub/插件中心删除在新结构上重套
+5. grep `legacyUpdateOptOut`，确认官方没有按该模式新增组件更新开关（第 5 条）
 
 ## 已上游化（勿再保留本地版）
 
