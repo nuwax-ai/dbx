@@ -1,15 +1,23 @@
+import { runRedisValueScan, type RedisValueScanControls } from "./redisValueScan";
+import { subscribeWebAppEvent } from "./webAppEvents";
+import type { MarkdownColumnComments, TransposedMarkdownLabels } from "@/lib/dataGrid/transposedMarkdown";
+import { readSnippetRemoteContentHash } from "@/lib/cloudSync/snippetAutoUploadConfig";
+import type { MongoDeleteId } from "@/lib/mongo/mongoDocumentValues";
 import type { SqlFileEncoding } from "./tauri";
 import type { StarRocksAlterOptions } from "@/lib/table/starrocksAlterOptions";
 import type { CreateTableDialectOptions } from "@/lib/table/starrocksPhysicalOptions";
 import type { MongoDumpFormat, MongoDumpSourceInput, MongoDumpCatalog, MongoRestoreSourcePreview, MongoDatabaseDumpRequest, MongoDatabaseRestoreRequest, MongoDatabaseDumpProgress } from "./mongodbDumpTypes";
 import type { MongoRestoreUpload, MongoSourceReadOptions } from "./mongodbDumpTypes";
 import type { DamengDumpKind, DamengDumpRequest, DamengDumpProgress } from "./damengDumpTypes";
+import type { OracleDatapumpRequest, OracleDatapumpProgress, OracleDatapumpDirectory } from "./oracleDatapumpTypes";
 import type { UserSkillRootSettings, UserSkillsListResult, UserSkillsReadResult } from "@/types/userSkills";
 import type { McpAccessPolicy, McpAccessRule, McpSubScopeMode, McpToolCatalog, PluginMcpGrant, PluginMcpView } from "@/types/mcpCatalog";
 import type { DatabaseBackupCommand, DatabaseBackupBackgroundStatus } from "@/lib/backup/backgroundDatabaseBackup";
 import type { NativeJobContext, NativeJobDetails, NativeJobList, NativeJobListRequest, NativeJobRequest, NativeJobOperationStatus, NativeJobPreparedPlan, NativeJobRef, NativeJobReferenceCatalog, NativeJobReferenceListRequest } from "@/lib/database/nativeJobs";
 import type { PlDebugBootstrap, PlDebugSessionRef, PlDebugStartIntent, PlDebugOperationRequest, PlDebugReadRequest, PlDebugReceipt, PlDebugSnapshot } from "@/lib/debug/plDebugProtocol";
 import type { PlDebugInspectRequest, PlDebugInspectResult, PlDebugCompileIntent, PlDebugCompileRef, PlDebugCompileReceipt } from "@/lib/debug/plDebugProtocol";
+import type { SqlStatementSyntaxDialect } from "@/lib/sql/sqlParameters";
+import type { PluginHostObservationEvent, PluginHostObservationGap } from "@/types/pluginObservation";
 
 export function plDebugBootstrap(): Promise<PlDebugBootstrap> {
   return post("/api/pl-debug/bootstrap", {});
@@ -80,6 +88,7 @@ export function prepareDatabaseBackupRestore(runId: string, index: number): Prom
 }
 import type {
   ConnectionConfig,
+  ConnectionConnectResult,
   ConnectionTestResult,
   DatabaseConnectionInfo,
   DatabaseInfo,
@@ -124,6 +133,8 @@ import type {
   OwnerInfo,
   QueryResult,
   SqlReferenceAnalysis,
+  SqlSyntaxDiagnostic,
+  SqlEditorAnalysis,
   DatabaseType,
   InstalledPlugin,
   JdbcDriverInfo,
@@ -174,6 +185,7 @@ import type {
   UpdateInfo,
   DownloadedUpdate,
   UpdateDownloadSource,
+  UpdateChannel,
   RedisCollectionPage,
   RedisBlob,
   RedisDatabaseInfo,
@@ -274,7 +286,7 @@ import type { PluginTableMetadata, PluginTableMetadataRequest } from "@/types/pl
 import type { PluginDataGrant, PluginDataQueryRequest, PluginDataQueryResult } from "@/types/pluginData";
 import type { PluginToolPreview } from "@/types/pluginAiTools";
 import type { CsvQuoteMode } from "@/lib/export/csvQuoteMode";
-import type { MigrationPreflight, MigrationReport } from "./migration";
+import type { MigrationPreflight, MigrationReport, CredentialResetPreparation, CredentialResetReport } from "./migration";
 export type { MigrationPreflight, MigrationReport } from "./migration";
 export const migrationStatus = (retry = false): Promise<MigrationPreflight> => get(`/api/migration/status${retry ? "?retry=true" : ""}`);
 export const migrationStart = (): Promise<MigrationReport> => post("/api/migration/start", {});
@@ -308,11 +320,11 @@ import type {
 import type { BuildTableSelectSqlOptions } from "@/lib/table/tableSelectSql";
 import type { DatabaseSearchSql, DatabaseSearchSqlOptions, SearchResultWhereOptions } from "@/lib/database/databaseSearch";
 import type { DatabaseStructureSearchSql, DatabaseStructureSearchSqlOptions } from "@/lib/database/databaseStructureSearch";
-import type { BuildEditableObjectSourceSqlInput, BuildRoutineRenameObjectSourceInput, FingerprintOracleRoutineObjectSourceInput, RewriteOracleRoutineReferencesInput, ValidateOracleExecutableObjectSourceInput } from "@/lib/table/objectSourceEditor";
+import type { BuildEditableObjectSourceSqlInput, BuildRoutineRenameObjectSourceInput, FingerprintOracleRoutineObjectSourceInput, NewObjectSourceStatements, RewriteOracleRoutineReferencesInput, ValidateOracleExecutableObjectSourceInput } from "@/lib/table/objectSourceEditor";
 import type { OracleTriggerSqlInput, PreparedOracleTriggerSql } from "@/lib/database/oracleTriggerSql";
 import type { OracleTableReferenceRewriteInput, OracleViewRenameSource, OracleViewRenameSourceInput, OracleViewRenameSourceReview } from "@/types/database";
 import type { BuildViewDdlInput } from "@/lib/table/viewDdl";
-import type { BuildRenameObjectSqlOptions } from "@/lib/table/objectRenameSql";
+import type { BuildRenameObjectSqlOptions, MysqlRenameDatabaseSqlOptions, MysqlRenameDatabaseStatements } from "@/lib/table/objectRenameSql";
 import type { CreateDatabaseSqlOptions } from "@/lib/database/createDatabaseSql";
 import type {
   DatabaseNameSqlOptions,
@@ -327,7 +339,8 @@ import type {
   VacuumTableSqlOptions,
 } from "@/lib/database/dbAdminSql";
 import type { BuildDatabaseSqlExportOptions, BuildExportInsertStatementsOptions, BuildExportSqlInsertOptions } from "@/lib/export/databaseExport";
-import { loadBrowserAppState, saveBrowserAppState } from "@/lib/backend/browserAppStateStorage";
+import { loadBrowserAppState, loadUpdatedBrowserAppState, saveBrowserAppState, saveBrowserAppStateIfNewer, updateBrowserAppState } from "@/lib/backend/browserAppStateStorage";
+import { reconcileSavedSqlEditorPositions, type SavedSqlEditorPositionsUpdate } from "@/lib/app/savedSqlEditorPosition";
 import type { DataCompareFromTablesOptions, DataCompareFromTablesPreparation, DataCompareSyncPlan, DataCompareSyncPlanOptions, DataComparePreparation, DataComparePreparationOptions } from "@/lib/dataGrid/dataCompare";
 import { apiUrl, apiWebSocketUrl } from "@/lib/common/webPath";
 import type {
@@ -539,6 +552,10 @@ export async function testConnection(config: ConnectionConfig): Promise<string> 
   return post("/api/connection/test", { config });
 }
 
+export async function connectionParameters(config: ConnectionConfig): Promise<import("@/lib/connection/connectionParameterCatalog").ConnectionParameterMetadata> {
+  return post("/api/connection/parameters", { config });
+}
+
 export async function testSshTunnel(config: ConnectionConfig): Promise<string> {
   return post("/api/connection/test-ssh-tunnel", { config });
 }
@@ -554,6 +571,10 @@ export async function testConnectionWithInfo(config: ConnectionConfig): Promise<
   }
   if (!response.ok) throw await backendResponseError(response);
   return normalizeConnectionTestResult(await response.json(), config);
+}
+
+export async function changeExpiredPassword(config: ConnectionConfig, newPassword: string): Promise<void> {
+  await post("/api/connection/change-expired-password", { config, new_password: newPassword });
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +612,10 @@ export async function salesforceCurrentUser(connectionId: string): Promise<Sales
 
 export async function connectDb(config: ConnectionConfig, clientAttempt?: number): Promise<string> {
   return post("/api/connection/connect", { config, clientAttempt });
+}
+
+export async function connectDbWithInfo(config: ConnectionConfig, clientAttempt?: number): Promise<ConnectionConnectResult> {
+  return post("/api/connection/connect-info", { config, clientAttempt });
 }
 
 export async function connectionDatabaseInfo(connectionId: string, database?: string): Promise<DatabaseConnectionInfo | undefined> {
@@ -728,8 +753,40 @@ export async function listLocalSshKeys(): Promise<LocalSshKey[]> {
   return [];
 }
 
-export async function listPlugins(): Promise<InstalledPlugin[]> {
-  return get("/api/plugins");
+const PLUGIN_LIST_TIMEOUT_MS = 8_000;
+let pendingPluginList: Promise<InstalledPlugin[]> | undefined;
+
+async function fetchPluginList(): Promise<InstalledPlugin[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PLUGIN_LIST_TIMEOUT_MS);
+  try {
+    const response = await fetch(apiUrl("/api/plugins"), { signal: controller.signal });
+    if (!response.ok) throw await backendResponseError(response);
+    return await response.json();
+  } catch (error) {
+    if (controller.signal.aborted) throw Object.assign(new Error("Plugin list request timed out"), { cause: error });
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function listPlugins(): Promise<InstalledPlugin[]> {
+  if (pendingPluginList) return pendingPluginList;
+  // The sidebar, tab headers and shortcuts all ask for this list on startup.
+  // A slow response should occupy only one browser connection, even with caching disabled.
+  const request = fetchPluginList().finally(() => {
+    if (pendingPluginList === request) pendingPluginList = undefined;
+  });
+  pendingPluginList = request;
+  return request;
+}
+
+async function afterPluginListChange<T>(result: Promise<T>): Promise<T> {
+  const value = await result;
+  // A subsequent refresh must start after the mutation instead of joining an older read.
+  pendingPluginList = undefined;
+  return value;
 }
 
 export async function listPluginTrustedKeys(): Promise<PluginTrustedKey[]> {
@@ -761,7 +818,7 @@ export async function fetchPluginMarketplaceCatalogs(): Promise<PluginRepository
 }
 
 export async function installMarketplacePlugin(request: PluginMarketplaceInstallRequest): Promise<PluginInstallResult> {
-  return post("/api/plugins/marketplace/install", request);
+  return afterPluginListChange(post("/api/plugins/marketplace/install", request));
 }
 
 export async function installPluginPackage(pathOrFile: string | File, allowUnsigned = false): Promise<PluginInstallResult> {
@@ -778,7 +835,7 @@ export async function installPluginPackage(pathOrFile: string | File, allowUnsig
   formData.append("file", blob, fileName);
   const response = await fetch(apiUrl(`/api/plugins/install?allow_unsigned=${allowUnsigned}`), { method: "POST", body: formData });
   if (!response.ok) throw new Error(await response.text());
-  return response.json();
+  return afterPluginListChange(response.json());
 }
 
 export async function installPluginPackageFromUrl(url: string, allowUnsigned = false): Promise<PluginInstallResult> {
@@ -794,15 +851,15 @@ export async function installPluginPackageFromUrl(url: string, allowUnsigned = f
   formData.append("file", blob, fileName);
   const response = await fetch(apiUrl(`/api/plugins/install?allow_unsigned=${allowUnsigned}&from_url=true`), { method: "POST", body: formData });
   if (!response.ok) throw new Error(await response.text());
-  return response.json();
+  return afterPluginListChange(response.json());
 }
 
 export async function rollbackPlugin(pluginId: string): Promise<PluginRollbackResult> {
-  return post("/api/plugins/rollback", { plugin_id: pluginId });
+  return afterPluginListChange(post("/api/plugins/rollback", { plugin_id: pluginId }));
 }
 
 export async function uninstallPlugin(pluginId: string): Promise<InstalledPlugin[]> {
-  return post("/api/plugins/uninstall", { plugin_id: pluginId });
+  return afterPluginListChange(post("/api/plugins/uninstall", { plugin_id: pluginId }));
 }
 
 export async function activatePlugin(pluginId: string): Promise<ActivePluginSession[]> {
@@ -877,28 +934,65 @@ export async function readPluginUiAsset(pluginId: string, path: string): Promise
   return pluginAssetPayload(`/api/plugins/${encodeURIComponent(pluginId)}/ui/${encodedPath}`);
 }
 
+type PluginEventSubscriber = { onEvent: (event: PluginEvent) => void; onBinary?: (event: PluginBinaryEvent) => void };
+
+const pluginEventSubscribers = new Set<PluginEventSubscriber>();
+let pluginEventSource: EventSource | undefined;
+
+/**
+ * Every plugin host shares one `/api/plugins/events` stream (#14027). A stream per
+ * workbench held one of the browser's six HTTP/1.1 connections per origin each, so
+ * a few open workbenches starved every later `fetch` (plugin invoke, reconnect),
+ * which then queued forever without an error.
+ */
 export async function subscribePluginEvents(onEvent: (event: PluginEvent) => void, onBinary?: (event: PluginBinaryEvent) => void): Promise<() => void> {
-  const source = new EventSource(apiUrl("/api/plugins/events"));
-  source.onmessage = (message) => {
-    const payload = JSON.parse(message.data) as ({ kind: "event" } & PluginEvent) | ({ kind: "binary" } & PluginBinaryEvent) | { kind: "lagged" };
-    if (payload.kind === "event") onEvent(payload);
-    if (payload.kind === "binary") onBinary?.(payload);
+  const subscriber: PluginEventSubscriber = { onEvent, onBinary };
+  pluginEventSubscribers.add(subscriber);
+  if (!pluginEventSource) {
+    const source = new EventSource(apiUrl("/api/plugins/events"));
+    source.onmessage = (message) => {
+      const payload = JSON.parse(message.data) as ({ kind: "event" } & PluginEvent) | ({ kind: "binary" } & PluginBinaryEvent) | { kind: "lagged" };
+      for (const current of pluginEventSubscribers) {
+        if (payload.kind === "event") current.onEvent(payload);
+        if (payload.kind === "binary") current.onBinary?.(payload);
+      }
+    };
+    pluginEventSource = source;
+  }
+  return () => {
+    if (!pluginEventSubscribers.delete(subscriber) || pluginEventSubscribers.size > 0) return;
+    pluginEventSource?.close();
+    pluginEventSource = undefined;
   };
-  return () => source.close();
 }
+
+/**
+ * Host observation events (`host.observe:*`) are published by the desktop shell
+ * (`install_host_observation_bridge`) only; the web shell has no SSE endpoint
+ * yet. This no-op keeps both transports signature-compatible: the workbench
+ * host passes `subscribeHostObservations` only in the Tauri runtime, so
+ * `capabilities.observations` stays absent on web and plugins gate on it.
+ */
+export async function subscribeHostObservations(_onEvent: (event: PluginHostObservationEvent) => void, _onGap?: (gap: PluginHostObservationGap) => void): Promise<() => void> {
+  return () => {};
+}
+
+/**
+ * Observation interest is registered with the desktop bus only (see
+ * `subscribeHostObservations`); the web shell has no observation delivery, so
+ * both transport calls are no-ops there.
+ */
+export async function setPluginObservationInterest(_ownerId: string, _pluginId: string): Promise<void> {}
+
+export async function clearPluginObservationInterest(_ownerId: string): Promise<void> {}
 
 /**
  * Subscribe to backend connection-liveness messages (#4339).
  *
- * The SSE payload is one `ConnectionLivenessMessage`: the plugin stream's `{ kind }` wrapper
- * multiplexes two streams, whereas here `kind` is the message's own discriminator.
+ * The SSE payload matches the `ConnectionLivenessMessage` emitted by the desktop shell.
  */
 export async function subscribeConnectionLiveness(onEvent: (event: ConnectionLivenessMessage) => void): Promise<() => void> {
-  const source = new EventSource(apiUrl("/api/connection/liveness-events"));
-  source.onmessage = (message) => {
-    onEvent(JSON.parse(message.data) as ConnectionLivenessMessage);
-  };
-  return () => source.close();
+  return subscribeWebAppEvent("connection-liveness", (data) => onEvent(JSON.parse(data) as ConnectionLivenessMessage));
 }
 
 /**
@@ -907,11 +1001,7 @@ export async function subscribeConnectionLiveness(onEvent: (event: ConnectionLiv
  * `{ connectionId }`，因此前端在 desktop（Tauri 事件）与 web 两种传输上解析同一种结构。
  */
 export async function subscribeConnectionIdleClosed(onEvent: (event: ConnectionIdleClosedEvent) => void): Promise<() => void> {
-  const source = new EventSource(apiUrl("/api/connection/idle-closed-events"));
-  source.onmessage = (message) => {
-    onEvent(JSON.parse(message.data) as ConnectionIdleClosedEvent);
-  };
-  return () => source.close();
+  return subscribeWebAppEvent("connection-idle-closed", (data) => onEvent(JSON.parse(data) as ConnectionIdleClosedEvent));
 }
 
 async function pluginAssetPayload(path: string): Promise<PluginUiAssetPayload> {
@@ -1197,6 +1287,10 @@ export async function revealPathInFileManager(_path: string): Promise<void> {
   throw new Error("Reveal in file manager is only available in the desktop app.");
 }
 
+export async function openPathWithDefaultApp(_path: string): Promise<void> {
+  throw new Error("Open with default application is only available in the desktop app.");
+}
+
 export async function deleteDatabaseBackupFiles(_paths: string[], _allowedRoots: string[] = []): Promise<number> {
   throw new Error("Database backup file management is only available in the desktop app.");
 }
@@ -1289,8 +1383,27 @@ export async function listSchemaInfos(connectionId: string, database: string): P
   return schemas.map((name) => ({ name, comment: null }));
 }
 
-export async function listTables(connectionId: string, database: string, schema: string, filter?: string, limit?: number, offset?: number, objectTypes?: SidebarObjectKind[], catalog?: string, tableNameFilter?: TableNameFilter, exactIdentity?: boolean): Promise<TableInfo[]> {
-  return get(`/api/schema/tables?${qs({ connection_id: connectionId, database, schema, filter, limit, offset, object_types: objectTypes?.join(","), catalog, table_name_filter: tableNameFilter ? JSON.stringify(tableNameFilter) : undefined, exact_identity: exactIdentity || undefined })}`);
+export async function listTables(
+  connectionId: string,
+  database: string,
+  schema: string,
+  filter?: string,
+  limit?: number,
+  offset?: number,
+  objectTypes?: SidebarObjectKind[],
+  catalog?: string,
+  tableNameFilter?: TableNameFilter,
+  exactIdentity?: boolean,
+  pageTableRoots?: boolean,
+): Promise<TableInfo[]> {
+  return get(
+    `/api/schema/tables?${qs({ connection_id: connectionId, database, schema, filter, limit, offset, object_types: objectTypes?.join(","), catalog, table_name_filter: tableNameFilter ? JSON.stringify(tableNameFilter) : undefined, exact_identity: exactIdentity || undefined, page_table_roots: pageTableRoots || undefined })}`,
+  );
+}
+
+/** Child tables of one parent table (TDengine super table), paged on demand. */
+export async function listTableChildren(connectionId: string, database: string, schema: string, parentName: string, limit?: number, offset?: number): Promise<TableInfo[]> {
+  return get(`/api/schema/table-children?${qs({ connection_id: connectionId, database, schema, table: parentName, limit, offset })}`);
 }
 
 export async function getTableComment(connectionId: string, database: string, schema: string, table: string, catalog?: string, exactIdentity?: boolean): Promise<string | null> {
@@ -1328,13 +1441,14 @@ export async function listObjects(
       table_name_filter: tableNameFilter ? JSON.stringify(tableNameFilter) : undefined,
       execution_id: executionId,
       identity_mode: readOptions?.identityMode,
+      lightweight: readOptions?.lightweight,
       exact_identity: options === true || undefined,
     })}`,
   );
 }
 
-export async function listObjectStatistics(connectionId: string, database: string, schema: string): Promise<ObjectStatistics[]> {
-  return get(`/api/schema/object-statistics?${qs({ connection_id: connectionId, database, schema })}`);
+export async function listObjectStatistics(connectionId: string, database: string, schema: string, exactIdentity?: boolean): Promise<ObjectStatistics[]> {
+  return get(`/api/schema/object-statistics?${qs({ connection_id: connectionId, database, schema, exact_identity: exactIdentity || undefined })}`);
 }
 
 export async function listCompletionObjects(connectionId: string, database: string, schema: string): Promise<ObjectInfo[]> {
@@ -1469,6 +1583,10 @@ export async function getTablePartitioning(connectionId: string, database: strin
   return get(`/api/schema/table-partitioning?${qs({ connection_id: connectionId, database, schema, table })}`);
 }
 
+export async function listDorisPartitions(connectionId: string, database: string, schema: string, table: string, catalog?: string): Promise<import("@/types/database").DorisPartitionsResult> {
+  return get(`/api/schema/doris-partitions?${qs({ connection_id: connectionId, database, schema, table, catalog })}`);
+}
+
 export async function listInvalidIndexes(connectionId: string, database: string, schema: string, table: string): Promise<string[]> {
   return get(`/api/schema/invalid-indexes?${qs({ connection_id: connectionId, database, schema, table })}`);
 }
@@ -1489,7 +1607,7 @@ export async function prepareSchemaDiff(options: SchemaDiffPreparationOptions): 
   return schemaDiffPreparationFromWire(await post<SchemaDiffPreparationWire>("/api/schema-diff/prepare", schemaDiffPreparationToWire(options)));
 }
 
-export async function generateSchemaSyncSql(diffs: TableDiff[], databaseType: DatabaseType, targetSchema?: string, functionDiffs?: FunctionDiff[], sequenceDiffs?: SequenceDiff[], ruleDiffs?: RuleDiff[], ownerDiffs?: OwnerDiff[], cascadeDelete?: boolean): Promise<string> {
+export async function generateSchemaSyncSql(diffs: TableDiff[], databaseType: DatabaseType, targetSchema?: string, functionDiffs?: FunctionDiff[], sequenceDiffs?: SequenceDiff[], ruleDiffs?: RuleDiff[], ownerDiffs?: OwnerDiff[], cascadeDelete?: boolean, compareCharset?: boolean): Promise<string> {
   return post("/api/schema-diff/generate-sync-sql", {
     diffs,
     databaseType,
@@ -1499,6 +1617,7 @@ export async function generateSchemaSyncSql(diffs: TableDiff[], databaseType: Da
     ruleDiffs: ruleDiffs ?? [],
     ownerDiffs: ownerDiffs ?? [],
     cascadeDelete: cascadeDelete ?? false,
+    compareCharset: compareCharset ?? true,
   });
 }
 
@@ -1703,6 +1822,8 @@ export async function executeMulti(
      *  (`BEGIN` / `START TRANSACTION`) open across executions until COMMIT /
      *  ROLLBACK instead of rolling it back when the batch ends. */
     preserveExplicitTransaction?: boolean;
+    /** Oracle SQL editor: fail a statement whose PL/SQL object stays INVALID. */
+    reportCompilationErrors?: boolean;
   },
 ): Promise<QueryResult[]> {
   return postQueryWithDiagnostics(
@@ -1757,6 +1878,8 @@ export async function executeMultiWithProgress(
     continueOnError?: boolean;
     executionMode?: "simple";
     preserveExplicitTransaction?: boolean;
+    /** Oracle SQL editor: fail a statement whose PL/SQL object stays INVALID. */
+    reportCompilationErrors?: boolean;
     executionId?: string;
   },
 ): Promise<QueryResult[]> {
@@ -1922,6 +2045,7 @@ export async function executeInManualTransaction(
   _timeoutSecs?: number,
   _boundStatements?: BlobBoundStatement[],
   _deferLobs?: boolean,
+  _reportCompilationErrors?: boolean,
 ): Promise<QueryResult[]> {
   throw new Error("Manual transaction management is only available in the desktop app.");
 }
@@ -1957,11 +2081,20 @@ export async function analyzeSqlReferences(sql: string, dialect?: string): Promi
   return post("/api/query/analyze-sql-references", { sql, dialect });
 }
 
-export async function findStatementAtCursor(sql: string, cursorPos: number, databaseType?: DatabaseType): Promise<string> {
+export async function analyzeSqlSyntax(sql: string, dialect?: string): Promise<SqlSyntaxDiagnostic[]> {
+  return post("/api/query/analyze-sql-syntax", { sql, dialect });
+}
+
+export async function analyzeSqlEditor(sql: string, dialect?: string): Promise<SqlEditorAnalysis> {
+  return post("/api/query/analyze-sql-editor", { sql, dialect });
+}
+
+export async function findStatementAtCursor(sql: string, cursorPos: number, databaseType?: DatabaseType, syntaxDialect?: SqlStatementSyntaxDialect): Promise<string> {
   return post("/api/query/find-statement-at-cursor", {
     sql,
     cursorPos,
     databaseType,
+    syntaxDialect,
   });
 }
 
@@ -2064,8 +2197,12 @@ export async function buildRenameObjectSql(options: BuildRenameObjectSqlOptions)
   return post("/api/query/build-rename-object-sql", { options });
 }
 
-export async function buildRenameDatabaseSql(options: { databaseType?: DatabaseType; oldName: string; newName: string; terminateConnections: boolean }): Promise<string> {
+export async function buildRenameDatabaseSql(options: { databaseType?: DatabaseType; oldName: string; newName: string; terminateConnections: boolean; identifierQuote?: string }): Promise<string> {
   return post("/api/query/build-rename-database-sql", options);
+}
+
+export async function buildMysqlRenameDatabaseSql(options: MysqlRenameDatabaseSqlOptions): Promise<MysqlRenameDatabaseStatements> {
+  return post("/api/query/build-mysql-rename-database-sql", { options });
 }
 
 export async function buildRenameDatabasePreflightSql(options: { databaseType?: DatabaseType; databaseName: string }): Promise<string> {
@@ -2146,6 +2283,12 @@ export async function buildExecutableObjectSourceStatements(input: BuildEditable
   });
 }
 
+export async function buildNewObjectSourceStatements(input: BuildEditableObjectSourceSqlInput): Promise<NewObjectSourceStatements> {
+  return post("/api/query/build-new-object-source-statements", {
+    input,
+  });
+}
+
 export async function validateOracleExecutableObjectSource(input: ValidateOracleExecutableObjectSourceInput): Promise<void> {
   return post("/api/query/validate-oracle-executable-object-source", { input });
 }
@@ -2164,6 +2307,10 @@ export async function buildExecutableObjectSourceSql(input: BuildEditableObjectS
 
 export async function buildEditableObjectSource(input: BuildEditableObjectSourceSqlInput): Promise<string> {
   return post("/api/query/build-editable-object-source", { input });
+}
+
+export async function buildOracleObjectExportSql(input: BuildEditableObjectSourceSqlInput): Promise<string> {
+  return post("/api/query/build-oracle-object-export-sql", { input });
 }
 
 export async function buildRoutineRenameObjectSourceStatements(input: BuildRoutineRenameObjectSourceInput): Promise<string[]> {
@@ -2438,6 +2585,7 @@ export async function aiAgentStream(
   signal?: AbortSignal,
   selectedDatabases?: string[],
   allowSkills = false,
+  pluginConnectionIds: string[] = [],
 ): Promise<string> {
   const res = await fetch(apiUrl("/api/ai/agent-stream"), {
     method: "POST",
@@ -2459,6 +2607,7 @@ export async function aiAgentStream(
       // The web server ignores this by design: local skill files are never
       // exposed to it (there is no request field on that route either).
       allowSkills,
+      pluginConnectionIds,
     }),
     signal,
   });
@@ -2737,7 +2886,7 @@ export async function loadEditorSettings(): Promise<unknown | null> {
   return loadBrowserAppState("editor_settings");
 }
 
-export async function saveEditorSettings(settings: unknown): Promise<void> {
+export async function saveEditorSettings(settings: unknown, _patch?: unknown): Promise<void> {
   await saveBrowserAppState("editor_settings", settings);
 }
 
@@ -2771,6 +2920,7 @@ export async function loadOpenTabsState(): Promise<OpenTabsStatePayload | null> 
     ? {
         tabs: payload.tabs,
         activeTabId: typeof payload.activeTabId === "string" ? payload.activeTabId : null,
+        ...(Array.isArray(payload.closedQueryDrafts) ? { closedQueryDrafts: payload.closedQueryDrafts } : {}),
         ...(payload.groups !== undefined ? { groups: payload.groups } : {}),
         ...(typeof payload.focusedGroupId === "string" ? { focusedGroupId: payload.focusedGroupId } : {}),
         ...(payload.orientation === "vertical" || payload.orientation === "horizontal" ? { orientation: payload.orientation } : {}),
@@ -2798,12 +2948,21 @@ export async function deleteDetachedTabHandoff(_tabId: string): Promise<void> {}
 export async function approveDetachedWindowClose(): Promise<void> {}
 
 export async function loadSavedSqlEditorPositions(): Promise<unknown[] | null> {
-  const value = await loadBrowserAppState("saved_sql_editor_positions");
+  const value = await loadUpdatedBrowserAppState("saved_sql_editor_positions", reconcileSavedSqlEditorPositions);
   return Array.isArray(value) ? value : null;
 }
 
-export async function saveSavedSqlEditorPositions(positions: unknown[]): Promise<void> {
-  await saveBrowserAppState("saved_sql_editor_positions", positions);
+export async function loadSqlDocumentBookmarks(documentKey: string): Promise<unknown | null> {
+  return loadBrowserAppState(`sql_document_bookmarks:${documentKey}`);
+}
+
+export async function saveSqlDocumentBookmarks(documentKey: string, bookmarks: unknown): Promise<void> {
+  await saveBrowserAppStateIfNewer(`sql_document_bookmarks:${documentKey}`, bookmarks as { updatedAt?: number });
+}
+
+export async function saveSavedSqlEditorPositions(update: SavedSqlEditorPositionsUpdate): Promise<void> {
+  const updateKey = update.type === "initialize" ? "initialize" : `file:${update.type === "save" ? update.position.savedSqlId : update.savedSqlId}`;
+  await updateBrowserAppState("saved_sql_editor_positions", updateKey, update, reconcileSavedSqlEditorPositions);
 }
 
 export async function loadTransferTaskLibrary(): Promise<unknown | null> {
@@ -2814,7 +2973,11 @@ export async function saveTransferTaskLibrary(library: unknown): Promise<void> {
   await saveBrowserAppState("transfer_task_library", library);
 }
 
-export async function completeAppClose(_action: "quit" | "hide"): Promise<void> {
+export async function completeAppClose(_action: "quit" | "hide", _quitRequestId?: string): Promise<void> {
+  return undefined;
+}
+
+export async function completeWindowClose(): Promise<void> {
   return undefined;
 }
 
@@ -2895,6 +3058,35 @@ export interface WebDavPasswordStatus {
 export interface WebDavSyncSecretsStatus {
   enabled: boolean;
   hasSavedPassphrase: boolean;
+}
+
+export interface S3Config {
+  endpoint?: string;
+  region?: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey?: string;
+  objectKey?: string;
+  forcePathStyle?: boolean;
+}
+
+export interface S3SyncSummary {
+  bucket: string;
+  objectKey: string;
+  bytes: number;
+  exportedAt?: string;
+  appVersion?: string;
+}
+
+export interface S3SecretStatus {
+  hasSavedSecret: boolean;
+}
+
+export interface S3DownloadResult {
+  summary: S3SyncSummary;
+  editorSettings?: unknown;
+  desktopSettings: DesktopSettings;
+  applySummary: WebDavDownloadResult["applySummary"];
 }
 
 export type SnippetProvider = "github" | "gitee" | "gitlab";
@@ -3003,6 +3195,34 @@ export async function webdavSyncDownload(config: WebDavConfig, secretsPassphrase
   return post("/api/cloud-sync/webdav/download", { config, secretsPassphrase, restoreSecrets, selection });
 }
 
+export async function s3SyncTest(config: S3Config): Promise<void> {
+  return post("/api/cloud-sync/s3/test", { config });
+}
+
+export async function s3SecretStatus(config: S3Config): Promise<S3SecretStatus> {
+  return post("/api/cloud-sync/s3/secret-status", { config });
+}
+
+export async function saveS3SavedSecret(config: S3Config, secretAccessKey: string): Promise<void> {
+  return post("/api/cloud-sync/s3/save-secret", { config, secretAccessKey });
+}
+
+export async function forgetS3SavedSecret(config: S3Config): Promise<void> {
+  return post("/api/cloud-sync/s3/forget-secret", { config });
+}
+
+export async function s3SyncInspect(config: S3Config, secretsPassphrase?: string): Promise<SyncSnapshotCatalog> {
+  return post("/api/cloud-sync/s3/inspect", { config, secretsPassphrase });
+}
+
+export async function s3SyncUpload(config: S3Config, editorSettings?: unknown, secretsPassphrase?: string, includeSecrets = false, selection?: SyncSelection): Promise<S3SyncSummary> {
+  return post("/api/cloud-sync/s3/upload", { config, editorSettings, secretsPassphrase, includeSecrets, selection });
+}
+
+export async function s3SyncDownload(config: S3Config, secretsPassphrase?: string, restoreSecrets = true, selection?: SyncSelection): Promise<S3DownloadResult> {
+  return post("/api/cloud-sync/s3/download", { config, secretsPassphrase, restoreSecrets, selection });
+}
+
 export async function snippetSyncTest(config: SnippetSyncConfig): Promise<void> {
   await post("/api/cloud-sync/snippet/test", { config });
 }
@@ -3047,7 +3267,7 @@ export async function snippetSyncInspect(config: SnippetSyncConfig, snippetPassp
   return post("/api/cloud-sync/snippet/inspect", { config, snippetPassphrase, secretsPassphrase });
 }
 
-export async function snippetSyncUpload(config: SnippetSyncConfig, editorSettings?: unknown, snippetPassphrase?: string, includeSecrets = false, secretsPassphrase?: string, selection?: SyncSelection, expectedRemoteContentHash?: string): Promise<SnippetSyncSummary> {
+export async function snippetSyncUpload(config: SnippetSyncConfig, editorSettings?: unknown, snippetPassphrase?: string, includeSecrets = false, secretsPassphrase?: string, selection?: SyncSelection, expectedRemoteContentHash?: string, automatic = false): Promise<SnippetSyncSummary> {
   return post("/api/cloud-sync/snippet/upload", {
     config,
     editorSettings,
@@ -3055,7 +3275,8 @@ export async function snippetSyncUpload(config: SnippetSyncConfig, editorSetting
     includeSecrets,
     secretsPassphrase,
     selection,
-    expectedRemoteContentHash,
+    expectedRemoteContentHash: expectedRemoteContentHash ?? (config.snippetId?.trim() ? readSnippetRemoteContentHash(config.provider, config.instanceUrl, config.snippetId) : undefined),
+    automatic,
   });
 }
 
@@ -3081,6 +3302,17 @@ export async function savePinnedTreeNodeIds(_ids: string[]): Promise<void> {
 
 export async function saveAiConversation(conversation: AiConversation): Promise<void> {
   return post("/api/ai/conversation", { conversation });
+}
+
+/** Patches only the plugin attachment list; see the Tauri counterpart. */
+export async function updateAiConversationPluginConnections(conversationId: string, pluginConnectionIds: string[]): Promise<void> {
+  return post("/api/ai/conversation/plugin-connections", { conversationId, pluginConnectionIds });
+}
+
+/** Column-only pin write (#14226); see the Tauri counterpart for why, including
+ *  the `false` = conversation-missing result. */
+export async function saveAiConversationPin(id: string, pinned: boolean, pinnedAt?: string): Promise<boolean> {
+  return post<boolean>("/api/ai/conversation/pin", { id, pinned, pinnedAt: pinnedAt ?? null });
 }
 
 export async function loadAiConversations(): Promise<AiConversation[]> {
@@ -3245,7 +3477,7 @@ export async function writeExternalSqlFile(_path: string, _content: string, _opt
   throw new Error("Saving external SQL file paths is only available in the desktop app");
 }
 
-export async function saveExternalSqlFile(_defaultFileName: string, _content: string, _filterExtension?: string, _encoding?: string): Promise<{ path: string; version: import("@/types/database").ExternalSqlFileVersion } | null> {
+export async function saveExternalSqlFile(_defaultFileName: string, _content: string, _filterExtension?: string, _encoding?: string, _defaultDirectory?: string): Promise<{ path: string; version: import("@/types/database").ExternalSqlFileVersion } | null> {
   throw new Error("Saving SQL files locally is only available in the desktop app");
 }
 
@@ -3254,13 +3486,15 @@ export interface SqlFileEntry {
   path: string;
   is_dir: boolean;
   children: SqlFileEntry[];
+  /** Last filesystem modification time in Unix milliseconds. */
+  modified_at?: number;
 }
 
 export async function listSqlFilesInFolder(_folderPath: string, _fileFilter?: string, _includeEmptyDirectories?: boolean): Promise<SqlFileEntry[]> {
   throw new Error("Listing SQL files in a folder is only available in the desktop app");
 }
 
-export async function searchSqlFileContents(_roots: string[], _query: string, _fileFilter?: string): Promise<import("@/lib/backend/tauri").SqlFileContentSearchResult> {
+export async function searchSqlFileContents(_roots: string[], _query: string, _fileFilter?: string, _includeContentHash?: boolean): Promise<import("@/lib/backend/tauri").SqlFileContentSearchResult> {
   throw new Error("Searching SQL file contents is only available in the desktop app");
 }
 
@@ -3274,6 +3508,14 @@ export async function renameSqlFileInFolder(_rootPath: string, _filePath: string
 
 export async function deleteSqlFileInFolder(_rootPath: string, _filePath: string): Promise<void> {
   throw new Error("Managing SQL files in folders is only available in the desktop app");
+}
+
+export async function moveSqlFileInFolder(_rootPath: string, _filePath: string, _targetRootPath: string, _directoryPath: string): Promise<string> {
+  throw new Error("Managing SQL files in folders is only available in the desktop app");
+}
+
+export async function watchSqlFileFolder(_folderPath: string, _recursive: boolean, _onChange: () => void): Promise<() => Promise<void>> {
+  throw new Error("Watching SQL folders is only available in the desktop app");
 }
 
 export async function createSqlFolderInFolder(_rootPath: string, _directoryPath: string, _folderName: string): Promise<string> {
@@ -3299,6 +3541,8 @@ export interface GlobalSearchRequest {
   respectIgnoreRules?: boolean;
   /** Max traversal depth (`WalkBuilder` semantics: root = 0, its entries = 1). */
   maxDepth?: number;
+  /** Client generated identifier used to cancel an in-flight scan. */
+  searchId?: string;
 }
 
 export interface GlobalSearchMatch {
@@ -3310,13 +3554,32 @@ export interface GlobalSearchMatch {
   lineText: string;
 }
 
-export async function globalSearch(_request: GlobalSearchRequest): Promise<GlobalSearchMatch[]> {
+export interface GlobalSearchError {
+  path: string;
+  message: string;
+}
+
+export interface GlobalSearchResponse {
+  matches: GlobalSearchMatch[];
+  errors: GlobalSearchError[];
+}
+
+export async function globalSearch(_request: GlobalSearchRequest): Promise<GlobalSearchResponse> {
+  throw new Error("Global content search is only available in the desktop app");
+}
+
+export async function cancelGlobalSearch(_searchId: string): Promise<void> {
   throw new Error("Global content search is only available in the desktop app");
 }
 
 export interface GlobalSearchSettings {
   roots: string[];
   extensions: string[];
+  matchMode?: "precise" | "enhanced";
+  showQuickFilters?: boolean;
+  itemTypes?: Record<string, boolean>;
+  indexMaxItems?: number;
+  indexColumns?: boolean;
 }
 
 export async function loadGlobalSearchSettings(): Promise<GlobalSearchSettings | null> {
@@ -3337,12 +3600,12 @@ export async function saveGlobalSearchSettings(settings: GlobalSearchSettings): 
 // ---------------------------------------------------------------------------
 
 export async function startTransfer(request: TransferRequest, onProgress: (progress: TransferProgress) => void, onStarted?: () => void): Promise<void> {
-  const { operationTimeoutSecs, ...backendRequest } = request;
+  const { operationTimeoutSecs, skipTargetForeignKeyChecks, ...backendRequest } = request;
   // 1. POST to start the transfer
   const res = await fetch(apiUrl("/api/transfer/start"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ request: backendRequest, operationTimeoutSecs }),
+    body: JSON.stringify({ request: backendRequest, operationTimeoutSecs, skipTargetForeignKeyChecks }),
   });
   if (!res.ok) throw await backendResponseError(res);
   onStarted?.();
@@ -3795,9 +4058,11 @@ export async function recordDatabaseExportDestination(_directory: string): Promi
 
 export async function startTableExport(request: TableExportRequest, onProgress: (progress: TableExportProgress) => void): Promise<TableExportProgress> {
   const { exportId } = request;
+  // A proxy may hold the SSE response until the first progress event. The server
+  // replays the latest event even if a small table finishes before we subscribe.
+  await post("/api/export/table", { request });
 
   return new Promise((resolve, reject) => {
-    let started = false;
     let settled = false;
     const eventSource = new EventSource(apiUrl(`/api/export/table/progress/${exportId}`));
 
@@ -3806,14 +4071,6 @@ export async function startTableExport(request: TableExportRequest, onProgress: 
       settled = true;
       eventSource.close();
       callback();
-    };
-
-    eventSource.onopen = () => {
-      if (started) return;
-      started = true;
-      post("/api/export/table", { request }).catch((error) => {
-        finish(() => reject(error));
-      });
     };
 
     eventSource.onmessage = (event) => {
@@ -3858,6 +4115,29 @@ export async function cancelDamengDump(_taskId: string): Promise<void> {
 
 export async function resolveDamengDumpTool(_binDir: string, _kind: DamengDumpKind): Promise<string> {
   throw new Error(DAMENG_DUMP_WEB_UNSUPPORTED);
+}
+
+// 数据泵依赖桌面端的本地 Oracle agent；Web 部署按设计没有 agent 宿主。
+const ORACLE_DATAPUMP_WEB_UNSUPPORTED = "Oracle Data Pump export/import requires the desktop application.";
+
+export async function startOracleDatapump(_request: OracleDatapumpRequest, _onProgress: (progress: OracleDatapumpProgress) => void): Promise<OracleDatapumpProgress> {
+  throw new Error(ORACLE_DATAPUMP_WEB_UNSUPPORTED);
+}
+
+export async function cancelOracleDatapump(_taskId: string): Promise<void> {
+  throw new Error(ORACLE_DATAPUMP_WEB_UNSUPPORTED);
+}
+
+export async function listOracleDatapumpDirectories(_connectionId: string, _database: string | null): Promise<OracleDatapumpDirectory[]> {
+  throw new Error(ORACLE_DATAPUMP_WEB_UNSUPPORTED);
+}
+
+export async function createOracleDatapumpDirectory(_connectionId: string, _database: string | null, _name: string, _path: string): Promise<void> {
+  throw new Error(ORACLE_DATAPUMP_WEB_UNSUPPORTED);
+}
+
+export async function dropOracleDatapumpDirectory(_connectionId: string, _database: string | null, _name: string): Promise<void> {
+  throw new Error(ORACLE_DATAPUMP_WEB_UNSUPPORTED);
 }
 
 export async function cancelTableExport(exportId: string): Promise<void> {
@@ -3925,11 +4205,11 @@ export async function createQueryResultTempFile(_extension = "xlsx"): Promise<st
   throw new Error("Opening query results in an external application is only available in the desktop app");
 }
 
-export async function exportQueryResultCsv(filePath: string, columns: string[], rows: readonly (readonly XlsxCellValue[])[], csvQuoteMode: CsvQuoteMode = "all", nullLiteral?: string): Promise<void> {
+export async function exportQueryResultCsv(filePath: string, columns: string[], rows: readonly (readonly XlsxCellValue[])[], csvQuoteMode: CsvQuoteMode = "all", nullLiteral?: string, csvWithoutBom = false): Promise<void> {
   const { formatCsv } = await import("@/lib/export/exportFormats");
   const content = formatCsv(columns, rows as (string | number | boolean | null)[][], csvQuoteMode, nullLiteral);
   const fileName = filePath.split(/[\\/]/).pop() || "export.csv";
-  const blob = new Blob(["\uFEFF", content], {
+  const blob = new Blob([csvWithoutBom ? "" : "\uFEFF", content], {
     type: "text/csv;charset=utf-8",
   });
   const url = URL.createObjectURL(blob);
@@ -3970,6 +4250,7 @@ export async function exportQueryResultXlsx(
   // through a `numFmt` display pattern.
   _dateTimeFormat?: string,
   headerCommentRows?: boolean,
+  bigintAsText?: boolean,
 ): Promise<void> {
   const { buildXlsxWorkbook } = await import("@/lib/export/xlsxExport");
   const workbook = buildXlsxWorkbook({
@@ -3981,6 +4262,7 @@ export async function exportQueryResultXlsx(
     numericColumnRightAlign,
     autoFilter,
     headerCommentRows,
+    bigintAsText,
   });
   const fileName = filePath.split(/[\\/]/).pop() || "export.xlsx";
   const blob = new Blob([new Uint8Array(workbook)], {
@@ -4008,9 +4290,10 @@ export async function exportQueryResultsXlsx(
   }[],
   autoFilter?: boolean,
   _dateTimeFormat?: string,
+  bigintAsText?: boolean,
 ): Promise<void> {
   const { buildXlsxWorkbookMulti } = await import("@/lib/export/xlsxExport");
-  const workbook = buildXlsxWorkbookMulti(autoFilter === undefined ? worksheets : worksheets.map((worksheet) => ({ ...worksheet, autoFilter: worksheet.autoFilter ?? autoFilter })));
+  const workbook = buildXlsxWorkbookMulti(worksheets.map((worksheet) => ({ ...worksheet, autoFilter: worksheet.autoFilter ?? autoFilter, bigintAsText })));
   const fileName = filePath.split(/[\\/]/).pop() || "export.xlsx";
   const blob = new Blob([new Uint8Array(workbook)], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -4028,8 +4311,10 @@ export async function exportQueryResultJson(filePath: string, columns: string[],
   downloadTextFile(filePath, "export.json", result.content, "application/json;charset=utf-8");
 }
 
-export async function exportQueryResultMarkdown(filePath: string, columns: string[], rows: readonly (readonly XlsxCellValue[])[]): Promise<void> {
-  const result = await post<{ content: string }>("/api/export/query-result-markdown", { columns, rows });
+export async function exportQueryResultMarkdown(filePath: string, columns: string[], rows: readonly (readonly XlsxCellValue[])[], transposedMarkdown?: TransposedMarkdownLabels, columnComments?: MarkdownColumnComments): Promise<void> {
+  // Layout belongs in the URL so the same records fit the same upload limit in either orientation.
+  const query = transposedMarkdown ? "?" + new URLSearchParams({ field: transposedMarkdown.field, data: transposedMarkdown.data }) : "";
+  const result = await post<{ content: string }>(`/api/export/query-result-markdown${query}`, { columns, rows, ...(columnComments && { columnComments }) });
   downloadTextFile(filePath, "export.md", result.content, "text/markdown;charset=utf-8");
 }
 
@@ -4076,15 +4361,13 @@ export async function redisKeyMetadataBatch(connectionId: string, db: number, ke
   });
 }
 
-export async function redisScanValues(connectionId: string, db: number, cursor: number, pattern: string, query: string, count: number, includeKeyMatches = false): Promise<RedisScanResult> {
-  return post("/api/redis/scan-values", {
-    connectionId,
-    db,
-    cursor,
-    pattern,
-    query,
-    includeKeyMatches,
-    count,
+export async function redisScanValues(connectionId: string, db: number, cursor: number, pattern: string, query: string, count: number, includeKeyMatches = false, controls?: RedisValueScanControls): Promise<RedisScanResult> {
+  const request = { connectionId, db, cursor, pattern, query, includeKeyMatches, count };
+  if (!controls) return post("/api/redis/scan-values", request);
+  return runRedisValueScan(controls, {
+    start: () => post("/api/redis/value-scan/start", request),
+    next: (scanId) => post("/api/redis/value-scan/next", { scanId }),
+    cancel: (scanId) => post("/api/redis/value-scan/cancel", { scanId }),
   });
 }
 
@@ -4100,8 +4383,8 @@ export async function redisGetTtl(connectionId: string, db: number, keyRaw: stri
   return post("/api/redis/get-ttl", { connectionId, db, keyRaw });
 }
 
-export async function redisGetStreamEntries(connectionId: string, db: number, keyRaw: string, cursor?: string): Promise<RedisStreamPage> {
-  return post("/api/redis/get-stream-entries", { connectionId, db, keyRaw, cursor });
+export async function redisGetStreamEntries(connectionId: string, db: number, keyRaw: string, cursor?: string, newestFirst?: boolean): Promise<RedisStreamPage> {
+  return post("/api/redis/get-stream-entries", { connectionId, db, keyRaw, cursor, ...(newestFirst ? { newestFirst } : {}) });
 }
 
 export async function redisGetStreamGroups(connectionId: string, db: number, keyRaw: string): Promise<RedisStreamGroup[]> {
@@ -5150,6 +5433,10 @@ export async function mongoCreateDatabase(connectionId: string, database: string
   await post("/api/mongo/create-database", { connectionId, database });
 }
 
+export async function mongoCreateCollection(connectionId: string, database: string, collection: string): Promise<void> {
+  await post("/api/mongo/create-collection", { connectionId, database, collection });
+}
+
 export async function mongoDropDatabase(connectionId: string, database: string): Promise<void> {
   await post("/api/mongo/drop-database", { connectionId, database });
 }
@@ -5564,11 +5851,11 @@ export async function mongoUpdateDocuments(connectionId: string, database: strin
   });
 }
 
-export async function mongoDeleteDocument(connectionId: string, database: string, collection: string, id: string, routing?: string): Promise<number> {
+export async function mongoDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string): Promise<number> {
   return documentDeleteDocument(connectionId, database, collection, id, routing);
 }
 
-export async function documentDeleteDocument(connectionId: string, database: string, collection: string, id: string, routing?: string, documentType?: string): Promise<number> {
+export async function documentDeleteDocument(connectionId: string, database: string, collection: string, id: MongoDeleteId, routing?: string, documentType?: string): Promise<number> {
   return post("/api/document-store/delete-document", {
     connectionId,
     database,
@@ -5833,10 +6120,11 @@ export async function deleteHistoryEntry(id: string): Promise<void> {
 // Updates
 // ---------------------------------------------------------------------------
 
-export async function checkForUpdates(locale?: string, source?: UpdateDownloadSource): Promise<UpdateInfo> {
+export async function checkForUpdates(locale?: string, source?: UpdateDownloadSource, channel: UpdateChannel = "stable"): Promise<UpdateInfo> {
   const params = new URLSearchParams();
   if (locale) params.set("locale", locale);
   if (source) params.set("source", source);
+  params.set("channel", channel);
   const query = params.size > 0 ? `?${params.toString()}` : "";
   return get(`/api/update/check${query}`);
 }
@@ -5844,6 +6132,16 @@ export async function checkForUpdates(locale?: string, source?: UpdateDownloadSo
 export async function fetchChangelog(lang?: string): Promise<import("@/lib/app/changelog").ChangelogData> {
   const query = lang ? `?lang=${encodeURIComponent(lang)}` : "";
   return get(`/api/changelog${query}`);
+}
+
+export async function fetchChangelogIndex(lang?: string): Promise<import("@/lib/app/changelog").ChangelogIndexData> {
+  const query = lang ? `?lang=${encodeURIComponent(lang)}` : "";
+  return get(`/api/changelog/index${query}`);
+}
+
+export async function fetchChangelogRelease(lang: string | undefined, tag: string): Promise<import("@/lib/app/changelog").ChangelogRelease> {
+  const query = lang ? `?lang=${encodeURIComponent(lang)}` : "";
+  return get(`/api/changelog/releases/${encodeURIComponent(tag)}${query}`);
 }
 
 export async function checkMcpServerStatus(): Promise<import("@/lib/backend/tauri").McpServerStatus> {
@@ -5896,11 +6194,15 @@ export async function getSystemProxyUrl(): Promise<string | null> {
   return null;
 }
 
-export async function downloadUpdate(_source: UpdateDownloadSource, _latestVersion: string, _attemptId: string, _releaseNotes?: string): Promise<DownloadedUpdate> {
+export async function downloadUpdate(_source: UpdateDownloadSource, _latestVersion: string, _attemptId: string, _releaseNotes?: string, _channel: UpdateChannel = "stable", _releaseTag?: string): Promise<DownloadedUpdate> {
   throw new Error("In-app update downloads are only available in the desktop app.");
 }
 
-export async function cancelUpdateDownload(): Promise<void> {}
+export async function cancelUpdateDownload(_attemptId: string): Promise<void> {}
+
+export async function getUpdateDownloadState(): Promise<import("./tauri").UpdateDownloadState> {
+  return { state: "idle" };
+}
 
 export async function getDownloadedUpdate(): Promise<DownloadedUpdate | null> {
   return null;
@@ -6020,3 +6322,6 @@ export async function deletePluginUiStorage(_pluginId: string, _key: string): Pr
 export async function openQueryResultTempFile(_path: string): Promise<void> {
   throw new Error("Opening query results requires the desktop app");
 }
+
+export const migrationPrepareCredentialReset = (): Promise<CredentialResetPreparation> => Promise.reject(new Error("Credential reset is only available in the Windows desktop app"));
+export const migrationResetCredentials = (_confirmationToken: string, _confirmed: boolean): Promise<CredentialResetReport> => Promise.reject(new Error("Credential reset is only available in the Windows desktop app"));

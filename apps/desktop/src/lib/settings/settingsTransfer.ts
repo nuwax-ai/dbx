@@ -1,10 +1,14 @@
-import { EDITOR_SETTINGS_DRAFT_KEYS, editorSettingsDraftFromSettings, type EditorSettingsDraftKey } from "./editorSettingsDraft";
-import { DEFAULT_CUSTOM_THEME_COLORS, DEFAULT_CUSTOM_THEME_DDL_COLORS, DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, DEFAULT_TOOLBAR_ITEMS, normalizeDesktopSettings, normalizeEditorSettings, type DesktopSettings, type EditorSettings } from "@/stores/settingsStore";
+import { SIDEBAR_HOVER_DELAY_MIN, SIDEBAR_HOVER_DELAY_MAX } from "@/lib/sidebar/sidebarHoverSettings";
+import { EDITOR_SETTINGS_DRAFT_KEYS, editorSettingsDraftFromSettings, type EditorSettingsDraftKey, type EditorSettingsImportPatch } from "./editorSettingsDraft";
+import { DEFAULT_TOOLBAR_ITEM_ORDER, normalizePinnedToolbarMenuItems, type ToolbarItemKey } from "./toolbarCustomization";
+import { DEFAULT_CUSTOM_THEME_COLORS, DEFAULT_CUSTOM_THEME_DDL_COLORS, DEFAULT_DESKTOP_SETTINGS, DEFAULT_EDITOR_SETTINGS, DEFAULT_TOOLBAR_ITEMS, normalizeDesktopSettings, normalizeEditorSettings, isSidebarConnectionIconStyle, type DesktopSettings, type EditorSettings } from "@/stores/settingsStore";
 import type { AppThemeMode } from "@/lib/app/appTheme";
 import { EDITOR_MAX_FONT_SIZE, EDITOR_MIN_FONT_SIZE } from "@/lib/editor/editorZoom";
+import { MAX_SQL_EDITOR_LINE_HEIGHT, MIN_SQL_EDITOR_LINE_HEIGHT } from "@/lib/editor/sqlEditorLineHeight";
 import { DATA_GRID_TYPE_COLOR_KEYS, DATA_GRID_TYPE_COLOR_SCHEME_AUTO_ID } from "@/lib/dataGrid/dataGridTypeColorScheme";
 import { SHORTCUT_DEFINITIONS } from "@/lib/editor/shortcutRegistry";
 import { DEFAULT_SQL_FORMATTER_RULE_SETTINGS, DEFAULT_SQL_FORMATTER_SETTINGS, isCompleteSqlFormatterSettings, type SqlFormatterOptionSettings, type SqlFormatterRuleSettings } from "@/lib/sql/sqlFormatterConfig";
+import { normalizePreferredTableAlias } from "@/lib/sql/sqlIdentifier";
 import { SQL_VARIABLE_SYNTAX_KEYS } from "@/lib/sql/sqlVariableSyntax";
 
 /**
@@ -80,8 +84,8 @@ export interface ParsedSettingsTransfer {
   formatVersion: number;
   appVersion?: string;
   exportedAt?: string;
-  /** Validated, normalized values for exactly the keys present in the file. */
-  editorSettings: Partial<EditorSettings>;
+  /** Validated values for exactly the keys present in the file. */
+  editorSettings: EditorSettingsImportPatch;
   /** Validated theme mode from the optional appearance section. */
   themeMode?: AppThemeMode;
   /** Validated desktop preferences for exactly the keys present in the file. */
@@ -103,6 +107,11 @@ export interface SettingsTransferExportMeta {
   appVersion?: string;
 }
 
+export interface SettingsTransferExportOptions {
+  /** Omit toolbar entries that have no meaning on the exporting platform. */
+  omitToolbarItemKeys?: readonly ToolbarItemKey[];
+}
+
 export function buildSettingsTransferFilename(date = new Date()): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -117,14 +126,24 @@ export function buildSettingsTransferFilename(date = new Date()): string {
  * The optional extras add the `appearance`/`desktop` sections; files written
  * by older versions simply lack them.
  */
-export function serializeSettingsTransfer(settings: EditorSettings, meta: SettingsTransferExportMeta = {}, extras: SettingsTransferExtras = {}): string {
+export function serializeSettingsTransfer(settings: EditorSettings, meta: SettingsTransferExportMeta = {}, extras: SettingsTransferExtras = {}, options: SettingsTransferExportOptions = {}): string {
   const desktopSettings = extras.desktopSettings ? pickTransferableDesktopSettings(extras.desktopSettings) : {};
+  const omittedToolbarItems = new Set(options.omitToolbarItemKeys ?? []);
+  const editor = editorSettingsDraftFromSettings(settings);
+  const editorPayload =
+    omittedToolbarItems.size === 0
+      ? editor
+      : {
+          ...editor,
+          toolbarItems: Object.fromEntries(Object.entries(editor.toolbarItems).filter(([key]) => !omittedToolbarItems.has(key as ToolbarItemKey))),
+          toolbarItemOrder: editor.toolbarItemOrder.filter((key) => !omittedToolbarItems.has(key)),
+        };
   const payload = {
     formatVersion: SETTINGS_TRANSFER_FORMAT_VERSION,
     app: { name: "dbx", ...(meta.appVersion ? { version: meta.appVersion } : {}) },
     exportedAt: new Date().toISOString(),
     settings: {
-      editor: editorSettingsDraftFromSettings(settings),
+      editor: editorPayload,
       ...(extras.themeMode ? { appearance: { themeMode: extras.themeMode } } : {}),
       ...(Object.keys(desktopSettings).length > 0 ? { desktop: desktopSettings } : {}),
     },
@@ -135,8 +154,9 @@ export function serializeSettingsTransfer(settings: EditorSettings, meta: Settin
 const SETTINGS_TRANSFER_CATEGORY_ORDER: readonly SettingsTransferCategoryId[] = ["appearance", "editor", "formatter", "navigation", "data", "shortcuts", "snippets", "other"];
 
 const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readonly EditorSettingsDraftKey[]> = {
-  appearance: ["fontFamily", "fontSize", "tableFontFamily", "uiFontFamily", "uiScale", "fontSmoothing", "theme", "customThemes", "activeCustomThemeId", "backgroundImage", "toolbarItems", "welcomePageMode", "webLogoPosition"],
+  appearance: ["fontFamily", "fontSize", "tableFontFamily", "uiFontFamily", "uiScale", "fontSmoothing", "theme", "customThemes", "activeCustomThemeId", "backgroundImage", "toolbarItems", "toolbarItemOrder", "welcomePageMode", "webLogoPosition", "sidebarConnectionIconStyle"],
   editor: [
+    "sqlLineHeight",
     "executeMode",
     "defaultTransactionMode",
     "keepExplicitTransactionInAutoCommit",
@@ -149,14 +169,21 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "showInsertValueHints",
     "showConnectionGroupPath",
     "autoAliasTables",
+    "preferredTableAlias",
+    "qualifyColumnCompletions",
+    "batchColumnSelectionIncludeComments",
+    "batchColumnSelectionEnabled",
     "tableCompletionSchemaQualification",
     "insertSpaceAfterCompletion",
+    "snippetCompletionSingleLine",
     "sqlServerSpaceConfirmsCompletion",
     "functionCompletionIncludeParams",
     "sequenceCompletionEnabled",
     "sortCompletionColumnsAlphabetically",
     "selectFirstCompletionOnOpen",
+    "completionAutoActivationDelayMs",
     "completionTriggerMode",
+    "completionMatchMode",
     "excludedCompletionItems",
     "wordWrap",
     "showWhitespace",
@@ -167,6 +194,7 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "restoreSqlFromSourcePasteEnabled",
     "sqlSemanticDiagnosticsMode",
     "confirmDangerousSqlExecution",
+    "blockDdlExecution",
     "continueOnErrorOnBatch",
     "confirmUnsavedSqlClose",
     "appCloseUnsavedTabsMode",
@@ -178,6 +206,7 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "generateSqlQuoteIdentifiers",
     "formatSqlOnSqlFileSave",
     "ddlOpenMode",
+    "ddlDisplayMode",
     "showTableDdlHoverPreview",
     "tableHoverLookupMode",
     "sqlVariableSubstitutionEnabled",
@@ -187,27 +216,36 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
   navigation: [
     "appLayout",
     "tabLayout",
+    "tabWrapMaxRows",
     "tabPlacement",
+    "crossWindowTabDragPreviewEnabled",
     "tabGroupMode",
     "colorizeConnectionTabs",
     "colorizeConnectionTabsScope",
     "tabSortMode",
     "tabMaxWidth",
+    "tabDoubleClickAction",
     "tabGroupRows",
     "sidebarActivation",
+    "sidebarColumnDoubleClickAction",
     "sidebarObjectDisplay",
+    "sidebarSimpleHideIndexes",
     "routineSourceOpenMode",
     "sidebarTableSearchEnabled",
     "sidebarSearchOpenedDatabasesOnly",
     "autoSelectActiveSidebarNode",
     "sidebarPinDefaultDatabase",
     "sidebarBrowseObjectsOnDatabaseActivation",
+    "sidebarAutoExpandOnDatabaseActivation",
+    "sidebarTableDoubleClickAction",
     "openTabsRestoreMode",
     "autoReloadRestoredDataTabsOnOpen",
     "disconnectTabHandlingMode",
     "deleteConnectionTabHandlingMode",
     "rememberConnectionDatabaseOnDelete",
     "deepLinkConnectionConfirmMode",
+    "duplicateTabTitleMode",
+    "connectionTabTitleFormat",
     "dataTabReuseMode",
     "openDataTabsNextToActive",
     "openTablesInDetachedWindow",
@@ -215,6 +253,10 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "objectBrowserAutoOpenDetailPanel",
     "sidebarObjectInfoMode",
     "sidebarAllowHorizontalScroll",
+    "sidebarShowConnectionEndpoints",
+    "sidebarShowGroupConnectionCounts",
+    "sidebarHoverEnabled",
+    "sidebarHoverDelay",
     "sidebarShowTooltips",
     "sidebarIndent",
     "sidebarFontSize",
@@ -243,6 +285,8 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "dataGridKeepFilterEditorExpanded",
     "dataGridTextFilterPanelHeight",
     "dataGridToolbarLayout",
+    "dataGridOrderByVisible",
+    "dataGridWhereRatio",
     "defaultAutoKeepResults",
     "pinResultTabOnClick",
     "multiStatementDefaultView",
@@ -255,6 +299,11 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "dataGridCrosshairColBg",
     "dataGridStripedRows",
     "dataGridZebraRowBg",
+    "dataGridResultBackground",
+    "dataGridPrimaryKeyColumnColorEnabled",
+    "dataGridPrimaryKeyColumnColor",
+    "dataGridNotNullColumnColorEnabled",
+    "dataGridNotNullColumnColor",
     "flatteningMultiLineText",
     "dataGridShowWhitespace",
     "pageSize",
@@ -269,6 +318,8 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "regexMaxMatchCount",
     "autoCalculateTotalRows",
     "modelGenerationTemplates",
+    "hideCommonColumns",
+    "hiddenCommonColumnNames",
     "tableColumnTemplateFields",
     "redisKeyTemplates",
     "redisDatabaseDisplayLimit",
@@ -277,21 +328,26 @@ const SETTINGS_TRANSFER_CATEGORY_KEYS: Record<SettingsTransferCategoryId, readon
     "damengClientBinDir",
     "autoOpenExportFolder",
     "applyColumnFormattersOnExport",
+    "csvWithoutBom",
     "csvQuoteMode",
     "csvNullMode",
     "queryResultExportFileNameSource",
     "exportRowLimitEnabled",
     "exportRowLimit",
     "queryExportKeysetOptimizationEnabled",
+    "globalNumberGrouping",
     "globalDateTimeDisplayFormat",
     "globalDateTimeExportFormat",
     "globalDateTimeImportFormat",
     "globalConnectTimeoutSecs",
     "globalQueryTimeoutSecs",
+    "globalWriteTimeoutSecs",
+    "globalIdleDisconnectSecs",
+    "globalKeepaliveIntervalSecs",
   ],
   shortcuts: ["shortcuts", "sqlShortcuts"],
   snippets: ["snippets", "snippetTriggerKey"],
-  other: ["updateDownloadSource", "updateNotificationsEnabled", "autoDownloadUpdates", "autoUpdateApp", "autoUpdateDrivers", "autoUpdateJdbc", "autoUpdateMcp", "autoUpdatePlugins"],
+  other: ["updateDownloadSource", "updateChannel", "updateNotificationsEnabled", "autoDownloadUpdates", "autoUpdateApp", "autoUpdateDrivers", "autoUpdateJdbc", "autoUpdateMcp", "autoUpdatePlugins"],
 };
 
 const KEY_TO_CATEGORY = new Map<string, SettingsTransferCategoryId>();
@@ -372,8 +428,10 @@ const PASS_THROUGH_BOOLEAN_KEYS = [
   "showWhitespace",
   "showExecutionTargetPicker",
   "autoAliasTables",
+  "qualifyColumnCompletions",
   "functionCompletionIncludeParams",
   "sequenceCompletionEnabled",
+  "snippetCompletionSingleLine",
   "fontSmoothing",
   "confirmDangerousSqlExecution",
   "confirmUnsavedSqlClose",
@@ -389,6 +447,8 @@ const PASS_THROUGH_BOOLEAN_KEYS = [
   "compactColumnHeaderActions",
   "dataGridQuickEntry",
   "dataGridStripedRows",
+  "dataGridPrimaryKeyColumnColorEnabled",
+  "dataGridNotNullColumnColorEnabled",
   "flatteningMultiLineText",
   "dataGridShowWhitespace",
   "infiniteScroll",
@@ -396,6 +456,7 @@ const PASS_THROUGH_BOOLEAN_KEYS = [
   "autoSelectActiveSidebarNode",
   "sidebarPinDefaultDatabase",
   "sidebarAllowHorizontalScroll",
+  "sidebarHoverEnabled",
   "sidebarShowTooltips",
   "updateNotificationsEnabled",
   "autoDownloadUpdates",
@@ -407,8 +468,10 @@ const PASS_THROUGH_BOOLEAN_KEYS = [
 ] as const satisfies readonly EditorSettingsDraftKey[];
 
 const PASS_THROUGH_FIELD_VALIDATORS: Partial<Record<EditorSettingsDraftKey, (value: unknown) => boolean>> = {
+  sidebarHoverDelay: (value) => typeof value === "number" && Number.isInteger(value) && value >= SIDEBAR_HOVER_DELAY_MIN && value <= SIDEBAR_HOVER_DELAY_MAX,
   // The editor font slider and the Ctrl+wheel zoom both clamp to this range.
   fontSize: (value) => typeof value === "number" && Number.isFinite(value) && value >= EDITOR_MIN_FONT_SIZE && value <= EDITOR_MAX_FONT_SIZE,
+  sqlLineHeight: (value) => typeof value === "number" && value >= MIN_SQL_EDITOR_LINE_HEIGHT && value <= MAX_SQL_EDITOR_LINE_HEIGHT,
   welcomePageMode: (value) => value === "intro" || value === "workspace",
   aiSqlApplyTargetMode: (value) => value === "current" || value === "first" || value === "new",
   appLayout: (value) => value === "separated" || value === "classic",
@@ -416,10 +479,12 @@ const PASS_THROUGH_FIELD_VALIDATORS: Partial<Record<EditorSettingsDraftKey, (val
   resultTabNamingMode: (value) => value === "source" || value === "ordinal" || value === "comment",
   activeCustomThemeId: (value) => typeof value === "string" && value.trim().length > 0,
   sidebarDensity: (value) => value === "default" || value === "compact",
-  // normalizeToolbarItems keeps unknown/typed values for every known key, so
-  // each one must already be the boolean the UI writes, and no extra key may
-  // appear.
-  toolbarItems: (value) => isPlainObject(value) && Object.keys(DEFAULT_TOOLBAR_ITEMS).every((key) => typeof value[key] === "boolean") && Object.keys(value).every((key) => key in DEFAULT_TOOLBAR_ITEMS),
+  sidebarConnectionIconStyle: isSidebarConnectionIconStyle,
+  // Each supplied toolbar key must already be the boolean the UI writes. The
+  // object may be partial because older and cross-platform files legitimately
+  // omit keys introduced later or owned by another runtime.
+  toolbarItems: isRawToolbarItemsShape,
+  toolbarItemOrder: isRawToolbarItemOrderShape,
   ...Object.fromEntries(PASS_THROUGH_BOOLEAN_KEYS.map((key) => [key, (value: unknown) => typeof value === "boolean"])),
 };
 
@@ -453,7 +518,7 @@ const CUSTOM_THEME_DDL_COLORS_SHAPE = valueKindShape(DEFAULT_CUSTOM_THEME_DDL_CO
  * cover them and a wrong-typed value (e.g. `background: {}`) would otherwise
  * pass validation and reach the persisted settings.
  */
-const CUSTOM_THEME_OPTIONAL_COLOR_KEYS = ["background", "foreground", "activeLine", "selection", "cursor", "gutterBackground", "lineNumber", "matchingBracket"] as const;
+const CUSTOM_THEME_OPTIONAL_COLOR_KEYS = ["schema", "alias", "background", "foreground", "activeLine", "selection", "cursor", "gutterBackground", "lineNumber", "matchingBracket"] as const;
 
 function hasValidOptionalColorKinds(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
@@ -530,14 +595,48 @@ function isRawShortcutSettingsShape(value: unknown): boolean {
 }
 
 /**
- * Raw shape: every known toolbar key must already be a boolean.
+ * Raw shape: visibility keys are booleans and pinned entries are strings.
  * normalizeToolbarItems coerces `exclusiveRightSidebarPanels` with `!== false`
  * (and fills the rest with nullish defaults), so a non-boolean like "no" would
  * otherwise be silently turned into `true` and pass the normalized round-trip
- * check. Unknown keys stay ignored for forward compatibility.
+ * check. Unknown keys are ignored for forward compatibility.
  */
 function isRawToolbarItemsShape(value: unknown): boolean {
-  return isPlainObject(value) && Object.entries(value).every(([key, entry]) => !(key in DEFAULT_TOOLBAR_ITEMS) || typeof entry === "boolean");
+  return (
+    isPlainObject(value) &&
+    Object.entries(value).every(([key, entry]) => {
+      if (key === "pinnedMenuItems") return Array.isArray(entry) && entry.every((item) => typeof item === "string");
+      return !(key in DEFAULT_TOOLBAR_ITEMS) || typeof entry === "boolean";
+    })
+  );
+}
+
+function isRawToolbarItemOrderShape(value: unknown): boolean {
+  return Array.isArray(value) && value.every((key) => typeof key === "string");
+}
+
+function normalizeImportedToolbarItems(value: unknown): Partial<EditorSettings["toolbarItems"]> {
+  const imported: Partial<EditorSettings["toolbarItems"]> = {};
+  if (!isPlainObject(value)) return imported;
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "pinnedMenuItems") imported.pinnedMenuItems = normalizePinnedToolbarMenuItems(entry);
+    else if (key in DEFAULT_TOOLBAR_ITEMS && typeof entry === "boolean") imported[key as Exclude<keyof EditorSettings["toolbarItems"], "pinnedMenuItems">] = entry;
+  }
+  return imported;
+}
+
+function normalizeImportedToolbarItemOrder(value: unknown): ToolbarItemKey[] {
+  const seen = new Set<ToolbarItemKey>();
+  const order: ToolbarItemKey[] = [];
+  if (!Array.isArray(value)) return order;
+  for (const key of value) {
+    if (typeof key !== "string" || !DEFAULT_TOOLBAR_ITEM_ORDER.includes(key as ToolbarItemKey)) continue;
+    const typedKey = key as ToolbarItemKey;
+    if (seen.has(typedKey)) continue;
+    seen.add(typedKey);
+    order.push(typedKey);
+  }
+  return order;
 }
 
 const SQL_VARIABLE_SYNTAX_KEY_SET = new Set<string>(SQL_VARIABLE_SYNTAX_KEYS);
@@ -551,7 +650,7 @@ const SQL_VARIABLE_SYNTAX_KEY_SET = new Set<string>(SQL_VARIABLE_SYNTAX_KEYS);
  * because the version boundary is known; nothing is inferred about which
  * style the user meant. Every future formatter option must be added here.
  */
-const SQL_FORMATTER_KEYS_ADDED_AFTER_TRANSFER_FORMAT = new Set<keyof SqlFormatterOptionSettings>(["commaPosition", "layoutStyle", ...(Object.keys(DEFAULT_SQL_FORMATTER_RULE_SETTINGS) as (keyof SqlFormatterRuleSettings)[])]);
+const SQL_FORMATTER_KEYS_ADDED_AFTER_TRANSFER_FORMAT = new Set<keyof SqlFormatterOptionSettings>(["commaPosition", "layoutStyle", "autoCaseKeywordsOnSpace", ...(Object.keys(DEFAULT_SQL_FORMATTER_RULE_SETTINGS) as (keyof SqlFormatterRuleSettings)[])]);
 
 /**
  * Complete-schema check that tolerates the absence of the post-transfer
@@ -607,11 +706,13 @@ const NESTED_FIELD_VALIDATORS: Partial<Record<EditorSettingsDraftKey, (value: un
  * inside `customThemes`).
  */
 const RAW_STRUCTURED_FIELD_VALIDATORS: Partial<Record<EditorSettingsDraftKey, (value: unknown) => boolean>> = {
+  preferredTableAlias: (value) => typeof value === "string" && (!value.trim() || !!normalizePreferredTableAlias(value)),
   customThemes: (value) => isArrayOfShape(value, isCustomThemeItem),
   dataGridTypeColorSchemes: (value) => isArrayOfShape(value, isDataGridTypeColorSchemeItem),
   tableColumnTemplateFields: isStringArray,
   shortcuts: isRawShortcutSettingsShape,
   toolbarItems: isRawToolbarItemsShape,
+  toolbarItemOrder: isRawToolbarItemOrderShape,
   sqlFormatter: isTransferableSqlFormatterSettings,
   sidebarHiddenTablePrefixes: isStringArray,
   redisKeyTemplates: isStringArray,
@@ -712,6 +813,12 @@ export function parseSettingsTransferFile(text: string, options: SettingsTransfe
   if (isPlainObject(editor) && !("dataGridKeepFilterEditorExpanded" in editor) && typeof editor.dataGridAutoHideFilterBuilder === "boolean") {
     editor.dataGridKeepFilterEditorExpanded = !editor.dataGridAutoHideFilterBuilder;
   }
+  // The sidebar table double-click preference used to be the boolean
+  // `sidebarTableClickNavigation` (true = 单击定位/双击新开). Translate it before
+  // the strict whitelist so exports from older builds keep importing.
+  if (isPlainObject(editor) && !("sidebarTableDoubleClickAction" in editor) && typeof editor.sidebarTableClickNavigation === "boolean") {
+    editor.sidebarTableDoubleClickAction = editor.sidebarTableClickNavigation ? "new-tab" : "default";
+  }
 
   const editorObject = isPlainObject(editor) ? editor : {};
   const presentKeys = EDITOR_SETTINGS_DRAFT_KEYS.filter((key) => key in editorObject);
@@ -725,7 +832,7 @@ export function parseSettingsTransferFile(text: string, options: SettingsTransfe
   const invalidKeys: string[] = [];
   for (const key of presentKeys) {
     const raw = editorObject[key];
-    if (jsonKindOf(raw) !== EXPECTED_JSON_KINDS.get(key)) {
+    if (key === "hiddenCommonColumnNames" ? raw !== null && !isStringArray(raw) : jsonKindOf(raw) !== EXPECTED_JSON_KINDS.get(key)) {
       invalidKeys.push(key);
       continue;
     }
@@ -754,6 +861,20 @@ export function parseSettingsTransferFile(text: string, options: SettingsTransfe
     const validator = PASS_THROUGH_FIELD_VALIDATORS[key] ?? NESTED_FIELD_VALIDATORS[key];
     if (validator && !validator(value)) {
       invalidKeys.push(key);
+      continue;
+    }
+    // Keep nested toolbar values partial. The normalizer fills missing keys,
+    // but those defaults must not overwrite the target draft during import.
+    if (key === "toolbarItems") {
+      imported[key] = deepClone(normalizeImportedToolbarItems(raw)) as never;
+      continue;
+    }
+    if (key === "toolbarItemOrder") {
+      imported[key] = normalizeImportedToolbarItemOrder(raw) as never;
+      continue;
+    }
+    if (key === "hiddenCommonColumnNames" && raw === null) {
+      imported.hiddenCommonColumnNames = null;
       continue;
     }
     if (typeof raw === "boolean" || typeof raw === "number" || typeof raw === "string") {

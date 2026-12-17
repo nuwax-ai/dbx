@@ -85,7 +85,24 @@ describe("browser app state storage under a mount path", () => {
       getItem: vi.fn((key: string) => captured.get(key) ?? null),
       setItem: vi.fn((key: string, value: string) => captured.set(key, value)),
       removeItem: vi.fn((key: string) => captured.delete(key)),
+      // safeLocalStorageKeys() enumerates via length/key(i) when pruning older revisions.
+      get length() {
+        return captured.size;
+      },
+      key(i: number) {
+        return [...captured.keys()][i] ?? null;
+      },
     });
+  }
+
+  async function writeEveryBackend() {
+    // One call per storage family: IndexedDB name, legacy fallback, versioned fallback
+    // and the pending-updates queue (the latter two were added upstream after v0.6.61).
+    const storage = await import("@/lib/backend/browserAppStateStorage");
+    await storage.saveBrowserAppState("open_tabs", { tabs: [], activeTabId: null });
+    await storage.saveBrowserAppStateIfNewer("document", { updatedAt: 7, bookmarks: [] });
+    await storage.updateBrowserAppState("open_tabs", "tab-1", { id: "tab-1" }, (_stored, _legacy, pending) => pending);
+    return storage;
   }
 
   it("opens a suffixed database and writes the suffixed localStorage fallback", async () => {
@@ -114,5 +131,32 @@ describe("browser app state storage under a mount path", () => {
 
     expect(openedNames).toEqual(["dbx-app-state"]);
     expect([...captured.keys()]).toEqual(["dbx-app-state:open_tabs"]);
+  });
+
+  it("scopes the upstream versioned-fallback and pending-updates keys as well", async () => {
+    setPathname("/api/v1/userapp/proxy/dbx/dev/1/197/");
+    const openedNames: string[] = [];
+    const captured = new Map<string, string>();
+    installFailingIndexedDb(openedNames);
+    installLocalStorageCapture(captured);
+
+    await writeEveryBackend();
+
+    const slug = "api-v1-userapp-proxy-dbx-dev-1-197";
+    expect(new Set(openedNames)).toEqual(new Set([`dbx-app-state:${slug}`]));
+    expect([...captured.keys()].sort()).toEqual([`dbx-app-state:${slug}:open_tabs`, `dbx-app-state-updates:${slug}:open_tabs`, `dbx-app-state-versioned:${slug}:document:7:clear`].sort());
+  });
+
+  it("keeps the versioned-fallback and pending-updates keys byte-identical for a root deployment", async () => {
+    setPathname("/");
+    const openedNames: string[] = [];
+    const captured = new Map<string, string>();
+    installFailingIndexedDb(openedNames);
+    installLocalStorageCapture(captured);
+
+    await writeEveryBackend();
+
+    expect(new Set(openedNames)).toEqual(new Set(["dbx-app-state"]));
+    expect([...captured.keys()].sort()).toEqual(["dbx-app-state-updates:open_tabs", "dbx-app-state-versioned:document:7:clear", "dbx-app-state:open_tabs"].sort());
   });
 });

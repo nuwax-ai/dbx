@@ -297,7 +297,7 @@ describe("settings search", () => {
     expect(searchSettings(webEntries, "desktop", "en")).toEqual([]);
   });
 
-  it("exposes WebDAV sync in Web settings without exposing snippet sync", () => {
+  it("exposes WebDAV and S3 sync in Web settings without exposing snippet sync", () => {
     const webEntries = resolveSettingsSearchEntries(SETTINGS_SEARCH_DEFINITIONS, { isWeb: true, visibleCategories: new Set<SettingsCategory>(["sync"]) }, translate, categoryLabels);
 
     expect(webEntries.map((entry) => entry.id)).toEqual([
@@ -308,6 +308,16 @@ describe("settings search", () => {
       "sync-webdav-remote-path",
       "sync-webdav-user-agent",
       "sync-webdav-auto-upload",
+      "sync-s3",
+      "sync-s3-endpoint",
+      "sync-s3-region",
+      "sync-s3-bucket",
+      "sync-s3-access-key-id",
+      "sync-s3-secret-access-key",
+      "sync-s3-remember-secret",
+      "sync-s3-object-key",
+      "sync-s3-force-path-style",
+      "sync-s3-auto-upload",
       "sync-secrets",
       "sync-secrets-passphrase",
       "sync-sync-remember-web-dav-password",
@@ -368,7 +378,7 @@ describe("settings search", () => {
   it("keeps the desktop-only toolbar switch and its search entry out of the Web build", () => {
     const desktopKeys = visibleToolbarVisibilityItems(TOOLBAR_VISIBILITY_ITEMS, false).map((item) => item.key);
     const webKeys = visibleToolbarVisibilityItems(TOOLBAR_VISIBILITY_ITEMS, true).map((item) => item.key);
-    expect(desktopKeys).toEqual(TOOLBAR_VISIBILITY_ITEMS.map((item) => item.key));
+    expect(desktopKeys).toEqual(TOOLBAR_VISIBILITY_ITEMS.filter((item) => !item.webOnly).map((item) => item.key));
     expect(webKeys).not.toContain("alwaysOnTop");
     // nuwax fork: the theme/github toolbar buttons are removed, so their visibility switches are gone too.
     expect(webKeys).not.toContain("theme");
@@ -419,6 +429,7 @@ describe("settings search", () => {
     const expectedControls: ReadonlyArray<Pick<SettingsSearchDefinition, "titleKey" | "category" | "targetId">> = [
       { titleKey: "settings.savedSqlOpenTarget", category: "editor", targetId: "editor" },
       { titleKey: "settings.confirmDangerousSqlExecution", category: "editor", targetId: "editor" },
+      { titleKey: "settings.blockDdlExecution", category: "editor", targetId: "editor-block-ddl-execution" },
       { titleKey: "settings.continueOnErrorOnBatch", category: "editor", targetId: "editor" },
       { titleKey: "settings.dataGridQuickEntry", category: "data", targetId: "data" },
       { titleKey: "settings.dataGridToolbarLayout", category: "data", targetId: "data-grid-toolbar-layout" },
@@ -428,6 +439,7 @@ describe("settings search", () => {
       { titleKey: "toolbar.driverManager", category: "appearance", targetId: "appearance" },
       { titleKey: "settings.webLogoPosition", category: "appearance", targetId: "appearance-web-logo-position" },
       { titleKey: "settings.sidebarObjectInfoMode", category: "navigation", targetId: "navigation" },
+      { titleKey: "settings.sidebarTableDoubleClickAction", category: "navigation", targetId: "navigation" },
       { titleKey: "settings.insertSpaceAfterCompletion", category: "editor", targetId: "editor" },
       { titleKey: "settings.functionCompletionIncludeParams", category: "editor", targetId: "editor" },
       { titleKey: "settings.completionTriggerMode", category: "editor", targetId: "editor" },
@@ -441,6 +453,7 @@ describe("settings search", () => {
       { titleKey: "settings.formatSqlOnSqlFileSave", category: "editor", targetId: "editor" },
       { titleKey: "settings.showTableDdlHoverPreview", category: "editor", targetId: "editor" },
       { titleKey: "settings.sqlFormatterKeywordCase", category: "formatter", targetId: "formatter" },
+      { titleKey: "settings.sqlFormatterAutoCaseKeywordsOnSpace", category: "formatter", targetId: "formatter" },
       { titleKey: "settings.sqlFormatterFunctionCase", category: "formatter", targetId: "formatter" },
       { titleKey: "settings.sqlFormatterDataTypeCase", category: "formatter", targetId: "formatter" },
       { titleKey: "settings.sqlFormatterIdentifierCase", category: "formatter", targetId: "formatter" },
@@ -492,5 +505,15 @@ describe("settings search", () => {
     for (const expectedControl of expectedControls) {
       expect(SETTINGS_SEARCH_DEFINITIONS).toContainEqual(expect.objectContaining(expectedControl));
     }
+  });
+
+  it("indexes the tabularRightFirstKeyword option under the SQL formatter indent style entry", () => {
+    const indentStyleDef = SETTINGS_SEARCH_DEFINITIONS.find((definition) => definition.id === "formatter-indent-style");
+    expect(indentStyleDef?.keywordKeys).toContain("settings.sqlFormatterIndentStyleTabularRightFirstKeyword");
+  });
+
+  it("indexes the clauseNewline option under the SQL formatter layout style entry", () => {
+    const layoutStyleDef = SETTINGS_SEARCH_DEFINITIONS.find((definition) => definition.id === "formatter-layout-style");
+    expect(layoutStyleDef?.keywordKeys).toContain("settings.sqlFormatterLayoutStyleClauseNewline");
   });
 });

@@ -93,7 +93,7 @@ test("contributor snapshot routing preserves docs deployment and mixed frontend 
   assert.match(job("changes"), /frontend:\s+- 'apps\/desktop\/\*\*'\s+- 'docs\/\*\*'/);
   const docsWorkflow = readFileSync(new URL("../workflows/docs.yml", import.meta.url), "utf8");
   assert.match(docsWorkflow, /paths: \["docs\/\*\*"\]/);
-  for (const file of ["contributors", "issue-claim", "notify", "plugin-dev-host", "spam-comment-guard"]) {
+  for (const file of ["contributors", "issue-automation", "notify", "plugin-dev-host"]) {
     assert.ok(job("changes").includes(`- '.github/workflows/${file}.yml'`));
   }
   for (const file of ["contributor-snapshot", "update-contributors"]) {
@@ -137,11 +137,11 @@ test("stable Rust, Agent and overall gates always inspect selected upstream resu
   }
 });
 
-test("frontend tests use two shards on separate runners", () => {
+test("frontend tests use four shards on separate runners", () => {
   const content = job("frontend-test");
   assert.match(content, /fail-fast: false/);
-  assert.match(content, /shard: \[1, 2\]/);
-  assert.ok(content.includes("--shard=${{ matrix.shard }}/2"));
+  assert.match(content, /shard: \[1, 2, 3, 4\]/);
+  assert.ok(content.includes("--shard=${{ matrix.shard }}/4"));
   assert.ok(content.includes("--reporter=github-actions"));
   assert.ok(content.includes("ci-vitest-file-timing-reporter.mjs"));
   assert.doesNotMatch(job("frontend-typecheck"), /vitest|oxfmt|oxlint/);
@@ -177,6 +177,49 @@ test("every old Agent stage has an independent owner and Java packaging remains 
   assert.ok(job("agent-integration").includes("if: matrix.scenario == 'rocketmq'"));
   assert.ok(job("agent-integration").includes('java-version: "21"'));
   for (const name of ["agent-rust", "agent-go", "agent-integration", "agent-java"]) assert.doesNotMatch(job(name), /continue-on-error: true/);
+});
+
+test("Neo4j Windows x64 release and CI use the Windows-compatible build", () => {
+  const release = readFileSync(new URL("../workflows/agents-release.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const neo4j = job("build-neo4j-native", release);
+  const modernBuild = neo4j.slice(neo4j.indexOf("- name: Cross-compile"), neo4j.indexOf("- name: Setup Windows-compatible Go"));
+  assert.match(modernBuild, /\["windows-aarch64"\]="windows\/arm64"/);
+  assert.doesNotMatch(modernBuild, /\["windows-x64"\]/, "a modern build must not overwrite the Windows 7-compatible artifact");
+  assert.match(neo4j, /go-version: "1\.20\.14"/);
+  assert.ok(neo4j.includes('build-windows-legacy.sh "$GITHUB_WORKSPACE/release-native/dbx-agent-neo4j-windows-x64.exe"'));
+  assert.ok(neo4j.includes("name: neo4j-native"));
+
+  const ci = job("agent-go");
+  const compatibilitySteps = ci.slice(ci.indexOf("- name: Setup Neo4j Windows-compatible Go"));
+  assert.equal((compatibilitySteps.match(/if: matrix\.driver == 'neo4j-go'/g) ?? []).length, 2);
+  assert.match(compatibilitySteps, /go-version: "1\.20\.14"/);
+  assert.ok(compatibilitySteps.includes("go.windows-legacy.sum"));
+  assert.ok(compatibilitySteps.includes('build-windows-legacy.sh "$RUNNER_TEMP/dbx-agent-neo4j-windows-x64.exe"'));
+});
+
+test("Oracle thin Go 1.20 build and OCI modfile split stay covered in release and CI", () => {
+  const release = readFileSync(new URL("../workflows/agents-release.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const thin = job("build-oracle-native", release);
+  assert.match(thin, /go-version: "1\.20\.14"/);
+  assert.ok(thin.includes("cache-dependency-path: agents/drivers/oracle-go/go.sum"));
+
+  const oci = job("build-oracle-oci-native", release);
+  assert.ok(oci.includes("cache-dependency-path: agents/drivers/oracle-go/go.oci.sum"));
+  assert.ok(oci.includes("go test -mod=readonly -modfile=go.oci.mod -tags oci ./..."));
+  assert.ok(oci.includes("go build -mod=readonly -modfile=go.oci.mod -tags oci"));
+
+  const ci = job("agent-go");
+  const oracleSteps = ci.slice(ci.indexOf("- name: Setup Oracle Windows-compatible Go"));
+  assert.equal((oracleSteps.match(/if: matrix\.driver == 'oracle-go'/g) ?? []).length, 2);
+  assert.match(oracleSteps, /go-version: "1\.20\.14"/);
+  assert.ok(oracleSteps.includes("go test -mod=readonly ./..."));
+  assert.ok(oracleSteps.includes("grep -q ': go1\\.20\\.14$'"));
+
+  const thinMod = readFileSync(new URL("../../agents/drivers/oracle-go/go.mod", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  assert.match(thinMod, /^go 1\.20$/m);
+  assert.doesNotMatch(thinMod, /github\.com\/godror\/godror/);
+  const ociMod = readFileSync(new URL("../../agents/drivers/oracle-go/go.oci.mod", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  assert.match(ociMod, /github\.com\/godror\/godror/);
 });
 
 test("shared Rust caches publish only complete builds outside the old cache namespace", () => {
@@ -296,6 +339,9 @@ test("Java CI acquires before original commands without retrying packaging or te
   for (const name of ["jdbc", "offline-jdbc-release"]) {
     assert.ok(job(name).includes("python3 .github/scripts/ci-gradle.py jdbc -- ./package.sh"));
   }
+  assert.ok(job("jdbc").includes("python3 .github/scripts/ci-gradle.py jdbc-test -- ./gradlew --no-daemon test --tests app.dbx.jdbc.LargeResponseRecoveryTest --tests app.dbx.jdbc.StatementCancelTest --tests app.dbx.jdbc.DeferredLobValuesTest"));
+  const release = readFileSync(new URL("../workflows/agents-release.yml", import.meta.url), "utf8");
+  assert.ok(release.includes("python3 .github/scripts/ci-gradle.py jdbc -- ./package.sh"));
   assert.ok(job("github-scripts").includes("python3 .github/scripts/ci-gradle.test.py"));
 });
 
@@ -305,8 +351,8 @@ test("mold downloads are isolated from extraction in CI and keepalive", () => {
   }
   assert.ok(job("agent-rust").includes("run: bash ../.github/scripts/ci-install-mold.sh"));
   const keepalive = readFileSync(new URL("../workflows/cache-keepalive.yml", import.meta.url), "utf8");
-  assert.ok(keepalive.includes("run: bash .github/scripts/ci-install-mold.sh"));
-  assert.ok(keepalive.includes("sudo python3 .github/scripts/ci-install-system-deps.py"));
+  assert.ok(keepalive.includes("prune-sccache-entries"));
+  assert.ok(!keepalive.includes("rust-test-keepalive"));
   assert.ok(job("github-scripts").includes("python3 .github/scripts/ci-install-mold.test.py"));
   assert.ok(job("github-scripts").includes("./.github/scripts/prepare-webview2-win7-runtime.test.ps1"));
 });
@@ -370,7 +416,7 @@ test("Rust test jobs install pinned nextest and retain separate doctests", () =>
   const pluginRelease = readFileSync(new URL("../workflows/plugin-cli-release.yml", import.meta.url), "utf8");
   const consumers = [job("packages"), job("rust-test"), job("agent-rust"), job("agent-integration"), job("test", pluginDevHost), job("prepare", pluginRelease)];
   for (const content of consumers) {
-    assert.ok(content.includes("uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91"));
+    assert.match(content, /^[\t ]*(?:-[\t ]+)?uses: taiki-e\/install-action@[0-9a-f]{40}(?:\s+#.*)?\s*$/m);
     assert.ok(content.includes("tool: cargo-nextest@0.9.137"));
     assert.doesNotMatch(content, /cargo test (?!.*--doc)/);
     const testCommand = content.indexOf("cargo nextest run") >= 0 ? "cargo nextest run" : content.includes("pnpm test:packages") ? "pnpm test:packages" : content.includes("ci-rust.mjs test") ? "ci-rust.mjs test" : "ci-agent-integration.sh";
@@ -431,6 +477,7 @@ test("Windows compatibility jobs cache Rust compilation without wrapping C or C+
   assert.ok(hostConfig.includes("target-applies-to-host = false"));
   assert.ok(hostConfig.includes("[host.x86_64-pc-windows-msvc]"));
   assert.ok(hostConfig.includes('rustflags = ["-Clink-arg=/Brepro"]'));
+  assert.ok(win7.includes('CARGO_BUILD_JOBS: "1"'));
   assert.ok(win7.includes("--timings"));
   assert.ok(win7.includes("name: DBX-win7-cargo-timings"));
   assert.ok(win7.includes("path: target/cargo-timings/"));
@@ -512,10 +559,4 @@ test("legacy Windows builds keep the 8 MiB main-thread stack", () => {
     assert.match(job(name, release), stackFlag, `release job ${name} must keep the 8 MiB main-thread stack in RUSTFLAGS`);
   }
   assert.match(job("build-windows-7-x64", sqlServerUserTest), stackFlag, "the SQL Server 2000 Win7 test build must keep the 8 MiB main-thread stack");
-});
-
-test("the Win7 PE audit fails when the stack reserve regresses", () => {
-  const audit = readFileSync(new URL("./assert-win7-pe-compat.ps1", import.meta.url), "utf8");
-  assert.ok(audit.includes("minimumStackReserve"));
-  assert.ok(audit.includes("link-arg=/STACK:8388608"));
 });

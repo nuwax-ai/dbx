@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	go_ora "github.com/sijms/go-ora/v2"
 	"github.com/sijms/go-ora/v2/configurations"
@@ -343,6 +346,7 @@ func TestExecuteOracleSelectRetriesXMLTypeDecodeFailures(t *testing.T) {
 			}
 			return rewrittenSQL, nil
 		},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -370,6 +374,7 @@ func TestExecuteOracleSelectDoesNotRewriteSuccessfulQueries(t *testing.T) {
 			rewriteCalled = true
 			return sqlText, nil
 		},
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -397,6 +402,7 @@ func TestExecuteOracleSelectDoesNotRetryOrdinaryErrors(t *testing.T) {
 			rewriteCalled = true
 			return sqlText, nil
 		},
+		nil,
 	)
 	if !errors.Is(err, originalErr) {
 		t.Fatalf("error = %v, want original error", err)
@@ -420,6 +426,7 @@ func TestExecuteOracleSelectKeepsDecodeErrorWhenNoXMLTypeRewriteApplies(t *testi
 		func(input string) (string, error) {
 			return input, nil
 		},
+		nil,
 	)
 	if !errors.Is(err, originalErr) {
 		t.Fatalf("error = %v, want original error", err)
@@ -1378,10 +1385,137 @@ func TestIsQuerySQLRequiresKeywordBoundary(t *testing.T) {
 		"selectivity FROM stats",
 		"withdraw FROM account",
 		"/* unterminated comment",
+		"((selectivity FROM stats))",
+		"(/* comment */ withdraw FROM account)",
+		"(SELECT1 FROM DUAL)",
+		"((WITH_rows))",
+		"(WITH$rows)",
+		"(/* unterminated comment SELECT 1 FROM DUAL)",
+		"((-- comment without a newline",
+		"(/* comment */)",
+		"(/* comment */ UPDATE test_table SET value = 1)",
 	}
 	for _, sqlText := range tests {
-		if isQuerySQL(sqlText) {
-			t.Fatalf("expected SQL not to be treated as query: %s", sqlText)
+		t.Run(sqlText, func(t *testing.T) {
+			if isQuerySQL(sqlText) {
+				t.Fatalf("expected SQL not to be treated as query: %s", sqlText)
+			}
+		})
+	}
+}
+
+var oracleQueryPrefixTestCases = []struct{ name, sql string }{
+	{"select", "SELECT 1 FROM DUAL"},
+	{"one_parenthesis", "(SELECT 1 FROM DUAL)"},
+	{"multiple_parentheses", "((SELECT 1 FROM DUAL))"},
+	{"inner_block_comment", "(/* comment */ SELECT 1 FROM DUAL)"},
+	{"inner_line_comment", "(-- comment\r\nSELECT 1 FROM DUAL)"},
+	{"mixed_prefixes", "/* before */ ( -- outer\n(/* inner */ (SELECT 1 FROM DUAL)))"},
+	{"minus", "(SELECT 1 FROM DUAL) MINUS (SELECT 2 FROM DUAL)"},
+	{"nested_set_query", "((SELECT 1 FROM DUAL) UNION ALL (SELECT 2 FROM DUAL))"},
+	{"with", "WITH rows AS (SELECT 1 FROM DUAL) SELECT * FROM rows"},
+	{"parenthesized_with", "-- before\n(/* inner */ ((WITH rows AS (SELECT 1 FROM DUAL) SELECT * FROM rows)))"},
+}
+
+func TestIsQuerySQLParenthesizedPrefixes(t *testing.T) {
+	for _, tc := range oracleQueryPrefixTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isQuerySQL(tc.sql) {
+				t.Fatalf("expected SQL to be treated as query: %s", tc.sql)
+			}
+		})
+	}
+}
+
+func TestParenthesizedQueryExecutionPreservesSQL(t *testing.T) {
+	for _, tc := range oracleQueryPrefixTestCases {
+		for _, method := range []string{"execute_query", "execute_query_page", "start_table_read"} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				db, drv := openOracleManualTxTestDB(t)
+				s := newServer()
+				s.db = db
+				t.Cleanup(s.closeAllQuerySessions)
+				requestJSON, err := json.Marshal(map[string]any{
+					"jsonrpc": "2.0", "id": 1, "method": method,
+					"params": map[string]any{"sql": tc.sql, "maxRows": 10, "pageSize": 1},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, shutdown := s.handleLine(string(requestJSON))
+				if shutdown || resp.Error != nil {
+					t.Fatalf("query failed: shutdown=%v error=%v", shutdown, resp.Error)
+				}
+				data, err := json.Marshal(resp.Result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result struct {
+					Rows      [][]any `json:"rows"`
+					SessionID *string `json:"session_id"`
+				}
+				if err := json.Unmarshal(data, &result); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(result.Rows, [][]any{{float64(1)}}) {
+					t.Fatalf("expected query rows, got %s", data)
+				}
+				if method != "execute_query" {
+					if result.SessionID == nil {
+						t.Fatalf("expected a paging session, got %s", data)
+					}
+					fetchMethod := "fetch_query_page"
+					if method == "start_table_read" {
+						fetchMethod = "fetch_table_read_page"
+					}
+					next, _, err := s.dispatch(fetchMethod, map[string]json.RawMessage{
+						"sessionId": json.RawMessage(strconv.Quote(*result.SessionID)),
+						"pageSize":  json.RawMessage("1"),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					page, ok := next.(queryPageResult)
+					if !ok || len(page.Rows) != 0 || page.HasMore || page.SessionID != nil {
+						t.Fatalf("expected the fixture cursor to finish without re-execution, got %+v", next)
+					}
+				}
+				drv.mu.Lock()
+				defer drv.mu.Unlock()
+				if !reflect.DeepEqual(drv.queries, []string{tc.sql}) {
+					t.Fatalf("driver SQL changed or query was reissued: got %q, want %q", drv.queries, tc.sql)
+				}
+				if contains(drv.execs, tc.sql) {
+					t.Fatalf("query was passed to ExecContext: %q", drv.execs)
+				}
+			})
+		}
+	}
+}
+
+func TestQueryPrefixNonQueriesUseExecContext(t *testing.T) {
+	for _, sqlText := range []string{
+		"/* comment */ UPDATE test_table SET value = 1",
+		"-- comment\nINSERT INTO test_table (value) VALUES ('SELECT')",
+		"DELETE FROM test_table WHERE value = 1",
+	} {
+		for _, method := range []string{"execute_query", "execute_query_page"} {
+			t.Run(sqlText+"/"+method, func(t *testing.T) {
+				db, drv := openOracleManualTxTestDB(t)
+				s := newServer()
+				s.db = db
+				_, _, err := s.dispatch(method, map[string]json.RawMessage{
+					"sql": json.RawMessage(strconv.Quote(sqlText)),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				drv.mu.Lock()
+				defer drv.mu.Unlock()
+				if len(drv.queries) != 0 || !contains(drv.execs, sqlText) {
+					t.Fatalf("DML routing changed: queries=%q execs=%q", drv.queries, drv.execs)
+				}
+			})
 		}
 	}
 }
@@ -2305,19 +2439,19 @@ func TestListTablesQueryAppliesMetadataConstraints(t *testing.T) {
 	})
 	sqlText := strings.ToUpper(query.SQL)
 
-	if !strings.Contains(sqlText, "UPPER(OBJECT_NAME) LIKE :4 ESCAPE '\\'") {
+	if !strings.Contains(sqlText, "UPPER(OBJECT_NAME) LIKE :3 ESCAPE '\\'") {
 		t.Fatalf("table listing should push filter predicate, got: %s", query.SQL)
 	}
-	if !strings.Contains(sqlText, "TABLE_TYPE IN (:5,:6)") {
+	if !strings.Contains(sqlText, "TABLE_TYPE IN (:4,:5)") {
 		t.Fatalf("table listing should push table type predicate, got: %s", query.SQL)
 	}
-	if !strings.Contains(sqlText, "ROWNUM <= :7") || !strings.Contains(sqlText, "DBX_RN > :8") {
+	if !strings.Contains(sqlText, "ROWNUM <= :6") || !strings.Contains(sqlText, "DBX_RN > :7") {
 		t.Fatalf("table listing should use rownum pagination, got: %s", query.SQL)
 	}
-	if len(query.Args) != 8 {
+	if len(query.Args) != 7 {
 		t.Fatalf("unexpected args: %#v", query.Args)
 	}
-	if query.Args[0] != "APP" || query.Args[1] != "APP" || query.Args[2] != "APP" || query.Args[3] != "%U%\\_%R%" || query.Args[4] != "TABLE" || query.Args[5] != "VIEW" || query.Args[6] != 511 || query.Args[7] != 10 {
+	if !reflect.DeepEqual(query.Args, []any{"APP", "APP", "%U%\\_%R%", "TABLE", "VIEW", 511, 10}) {
 		t.Fatalf("constraints args were not normalized: %#v", query.Args)
 	}
 }
@@ -2388,6 +2522,144 @@ func TestListObjectsSQLUsesSplitDictionaryQuery(t *testing.T) {
 	if !strings.Contains(sqlText, "ALL_SYNONYMS") || !strings.Contains(sqlText, "'SYNONYM' AS OBJECT_TYPE") {
 		t.Fatalf("object listing should include schema synonyms, got: %s", query.SQL)
 	}
+	// Every object-list branch projects the validity column so the shared scan
+	// position is uniform: ALL_OBJECTS reads STATUS, tables/synonyms stay NULL.
+	if strings.Count(sqlText, "AS OBJECT_STATUS") != 4 {
+		t.Fatalf("object listing should project OBJECT_STATUS once per branch, got: %s", query.SQL)
+	}
+	if !strings.Contains(sqlText, "O.STATUS AS OBJECT_STATUS") {
+		t.Fatalf("object listing should read ALL_OBJECTS.STATUS, got: %s", query.SQL)
+	}
+	if !strings.Contains(sqlText, "OBJECT_NAME, OBJECT_TYPE, COMMENTS, PARENT_SCHEMA, PARENT_NAME, OBJECT_STATUS, CREATED_AT, UPDATED_AT") {
+		t.Fatalf("object listing should select validity and timestamp columns through the paging wrappers, got: %s", query.SQL)
+	}
+	if !strings.Contains(sqlText, "TO_CHAR(O.CREATED, 'YYYY-MM-DD HH24:MI:SS') AS CREATED_AT") ||
+		!strings.Contains(sqlText, "TO_CHAR(O.LAST_DDL_TIME, 'YYYY-MM-DD HH24:MI:SS') AS UPDATED_AT") {
+		t.Fatalf("object listing should project CREATED and LAST_DDL_TIME from ALL_OBJECTS, got: %s", query.SQL)
+	}
+}
+
+func TestListObjectsReportsDictionaryValidity(t *testing.T) {
+	steps := []oracleViewSourceQueryStep{
+		{queryContains: "SYS_CONTEXT('USERENV', 'SESSION_USER')", args: []driver.Value{}, rows: [][]driver.Value{{"OTHER"}}},
+		{
+			queryContains: "FROM ALL_OBJECTS",
+			args:          []driver.Value{"APP", "FUNCTION", "PACKAGE", "PROCEDURE"},
+			columns:       []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME", "OBJECT_STATUS", "CREATED_AT", "UPDATED_AT"},
+			rows: [][]driver.Value{
+				{"VALID_PROC", "PROCEDURE", nil, nil, nil, "VALID", "2026-01-10 09:00:00", "2026-01-11 10:30:00"},
+				{"BROKEN_FUNC", "FUNCTION", nil, nil, nil, "INVALID", "2026-01-12 08:00:00", nil},
+				{"UNKNOWN_PKG", "PACKAGE", nil, nil, nil, nil, nil, nil},
+			},
+		},
+	}
+	db, scripted := openOracleViewSourceTestDB(t, steps)
+	s := newServer()
+	s.db = db
+	constraints := metadataListConstraints{ObjectTypes: []string{"PROCEDURE", "FUNCTION", "PACKAGE"}}
+	objects, err := s.listObjects("APP", constraints)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 3 || scripted.next != len(scripted.steps) {
+		t.Fatalf("unexpected list result: %#v queries=%d", objects, scripted.next)
+	}
+	if objects[0].Valid == nil || !*objects[0].Valid {
+		t.Fatalf("VALID status should map to valid=true: %#v", objects[0])
+	}
+	if objects[0].CreatedAt == nil || *objects[0].CreatedAt != "2026-01-10 09:00:00" ||
+		objects[0].UpdatedAt == nil || *objects[0].UpdatedAt != "2026-01-11 10:30:00" {
+		t.Fatalf("object timestamps should map from ALL_OBJECTS: %#v", objects[0])
+	}
+	if objects[1].Valid == nil || *objects[1].Valid {
+		t.Fatalf("INVALID status should map to valid=false: %#v", objects[1])
+	}
+	if objects[1].CreatedAt == nil || *objects[1].CreatedAt != "2026-01-12 08:00:00" || objects[1].UpdatedAt != nil {
+		t.Fatalf("partial timestamps should preserve present values: %#v", objects[1])
+	}
+	if objects[2].Valid != nil || objects[2].CreatedAt != nil || objects[2].UpdatedAt != nil {
+		t.Fatalf("absent status/timestamps must stay nil: %#v", objects[2])
+	}
+	data, err := json.Marshal(objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"valid":null`) || strings.Contains(string(data), `"created_at":null`) || strings.Contains(string(data), `"updated_at":null`) {
+		t.Fatalf("nil validity/timestamps must be omitted from JSON: %s", data)
+	}
+}
+
+// The broad object list already reports ALL_OBJECTS.STATUS for INDEX rows. An
+// INDEX-only request must return the same validity for the same index instead of
+// silently dropping it, otherwise the marker depends on how the list was opened.
+func TestIndexValidityMatchesBroadAndIndexOnlyLists(t *testing.T) {
+	const owner = "APP"
+	columns := []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME", "OBJECT_STATUS", "CREATED_AT", "UPDATED_AT"}
+	indexRow := []driver.Value{"IX_BROKEN", "INDEX", nil, owner, "T", "INVALID", "2026-02-01 08:00:00", "2026-02-02 09:00:00"}
+	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
+		{queryContains: "SYS_CONTEXT('USERENV', 'SESSION_USER')", args: []driver.Value{}, rows: [][]driver.Value{{"OTHER"}}},
+		{queryContains: "FROM ALL_TABLES", columns: columns, args: []driver.Value{owner, owner, owner, owner}, rows: [][]driver.Value{indexRow}},
+		{queryContains: "SYS_CONTEXT('USERENV', 'SESSION_USER')", args: []driver.Value{}, rows: [][]driver.Value{{"OTHER"}}},
+		{queryContains: "FROM ALL_INDEXES", columns: columns, args: []driver.Value{owner, "INDEX"}, rows: [][]driver.Value{indexRow}},
+	})
+	s := newServer()
+	s.db = db
+	broad, err := s.listObjects(owner, metadataListConstraints{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexOnly, err := s.listObjects(owner, metadataListConstraints{ObjectTypes: []string{"INDEX"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scripted.next != len(scripted.steps) {
+		t.Fatalf("expected %d list queries, got %d", len(scripted.steps), scripted.next)
+	}
+	if len(broad) != 1 || len(indexOnly) != 1 {
+		t.Fatalf("unexpected list sizes: broad=%#v indexOnly=%#v", broad, indexOnly)
+	}
+	if broad[0].Valid == nil || *broad[0].Valid {
+		t.Fatalf("broad index listing should report INVALID: %#v", broad[0])
+	}
+	if indexOnly[0].Valid == nil || *indexOnly[0].Valid {
+		t.Fatalf("INDEX-only listing should report the same INVALID status: %#v", indexOnly[0])
+	}
+}
+
+func TestOracleObjectValidStatusMapsDictionaryValues(t *testing.T) {
+	boolPointer := func(value bool) *bool { return &value }
+	tests := []struct {
+		name   string
+		status sql.NullString
+		want   *bool
+	}{
+		{"valid", sql.NullString{String: "VALID", Valid: true}, boolPointer(true)},
+		{"invalid lower case", sql.NullString{String: " invalid ", Valid: true}, boolPointer(false)},
+		{"null", sql.NullString{}, nil},
+		{"empty", sql.NullString{String: "", Valid: true}, nil},
+		{"unknown", sql.NullString{String: "UNUSABLE", Valid: true}, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := oracleObjectValidStatus(test.status)
+			if (got == nil) != (test.want == nil) || (got != nil && *got != *test.want) {
+				t.Fatalf("oracleObjectValidStatus(%v) = %v, want %v", test.status, got, test.want)
+			}
+		})
+	}
+}
+
+func TestListTablesQueryKeepsThreeColumnShape(t *testing.T) {
+	queries := map[string]oracleMetadataListQuery{
+		"broad":     oracleListTablesQuery("APP", metadataListConstraints{}),
+		"requested": oracleListTablesQuery("APP", metadataListConstraints{ObjectTypes: []string{"TABLE", "VIEW", "MATERIALIZED_VIEW"}}),
+	}
+	for name, query := range queries {
+		upper := strings.ToUpper(query.SQL)
+		if strings.Contains(upper, "OBJECT_STATUS") || strings.Contains(upper, "CREATED_AT") || strings.Contains(upper, "UPDATED_AT") {
+			t.Fatalf("%s table listing must stay three columns: %s", name, query.SQL)
+		}
+	}
 }
 
 func TestTableIndexDDLExclusionBindsConstraintIndexOwner(t *testing.T) {
@@ -2421,7 +2693,7 @@ func TestTableIndexDDLExclusionBindsConstraintIndexOwner(t *testing.T) {
 func TestSchemaIndexObjectsPreserveBothOwnersThroughRPC(t *testing.T) {
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		{queryContains: "SYS_CONTEXT('USERENV', 'SESSION_USER')", args: []driver.Value{}, rows: [][]driver.Value{{"APP"}}},
-		{queryContains: "USER_INDEXES", args: []driver.Value{"INDEX", int64(2), int64(0)}, columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME"}, rows: [][]driver.Value{{" Ix (a) ", "INDEX", nil, "Table Owner", " T(a) "}}},
+		{queryContains: "USER_INDEXES", args: []driver.Value{"INDEX", int64(2), int64(0)}, columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME", "OBJECT_STATUS", "CREATED_AT", "UPDATED_AT"}, rows: [][]driver.Value{{" Ix (a) ", "INDEX", nil, "Table Owner", " T(a) ", nil, nil, nil}}},
 	})
 	s := newServer()
 	s.db = db
@@ -2448,7 +2720,7 @@ func TestSchemaIndexObjectsPreserveBothOwnersThroughRPC(t *testing.T) {
 func TestSchemaIndexObjectsDoNotReportPGAFailureAsEmpty(t *testing.T) {
 	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		{queryContains: "SYS_CONTEXT('USERENV', 'SESSION_USER')", args: []driver.Value{}, rows: [][]driver.Value{{"APP"}}},
-		{queryContains: "FROM USER_TABLES", args: []driver.Value{"INDEX"}, err: errors.New("ORA-04036: PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT")},
+		{queryContains: "FROM USER_INDEXES", args: []driver.Value{"INDEX"}, err: errors.New("ORA-04036: PGA memory used by the instance exceeds PGA_AGGREGATE_LIMIT")},
 	})
 	s := newServer()
 	s.db = db
@@ -2462,7 +2734,7 @@ func TestExactSchemaIndexAllDictionaryPagePreservesMissingParent(t *testing.T) {
 	owner := " Index Owner "
 	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
 		{queryContains: "SYS_CONTEXT('USERENV', 'SESSION_USER')", args: []driver.Value{}, rows: [][]driver.Value{{"Other Owner"}}},
-		{queryContains: "ALL_INDEXES", args: []driver.Value{owner, owner, owner, owner, "INDEX", int64(3), int64(1)}, columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME"}, rows: [][]driver.Value{{" Ix (a) ", "INDEX", nil, nil, nil}}},
+		{queryContains: "ALL_INDEXES", args: []driver.Value{owner, "INDEX", int64(3), int64(1)}, columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME", "OBJECT_STATUS", "CREATED_AT", "UPDATED_AT"}, rows: [][]driver.Value{{" Ix (a) ", "INDEX", nil, nil, nil, nil, nil, nil}}},
 	})
 	s := newServer()
 	s.db = db
@@ -2625,19 +2897,19 @@ func TestListObjectsQueryAppliesMetadataConstraints(t *testing.T) {
 	})
 	sqlText := strings.ToUpper(query.SQL)
 
-	if !strings.Contains(sqlText, "UPPER(OBJECT_NAME) LIKE :5 ESCAPE '\\'") {
+	if !strings.Contains(sqlText, "UPPER(OBJECT_NAME) LIKE :2 ESCAPE '\\'") {
 		t.Fatalf("object listing should push filter predicate, got: %s", query.SQL)
 	}
-	if !strings.Contains(sqlText, "OBJECT_TYPE IN (:6,:7)") {
+	if !strings.Contains(sqlText, "OBJECT_TYPE IN (:3,:4)") {
 		t.Fatalf("object listing should push object type predicate, got: %s", query.SQL)
 	}
-	if !strings.Contains(sqlText, "ROWNUM <= :8") || !strings.Contains(sqlText, "DBX_RN > :9") {
+	if !strings.Contains(sqlText, "ROWNUM <= :5") || !strings.Contains(sqlText, "DBX_RN > :6") {
 		t.Fatalf("object listing should use rownum pagination, got: %s", query.SQL)
 	}
-	if len(query.Args) != 9 {
+	if len(query.Args) != 6 {
 		t.Fatalf("unexpected args: %#v", query.Args)
 	}
-	if query.Args[0] != "APP" || query.Args[1] != "APP" || query.Args[2] != "APP" || query.Args[3] != "APP" || query.Args[4] != "%P%K%G%\\%%" || query.Args[5] != "FUNCTION" || query.Args[6] != "PACKAGE" || query.Args[7] != 25 || query.Args[8] != 0 {
+	if !reflect.DeepEqual(query.Args, []any{"APP", "%P%K%G%\\%%", "FUNCTION", "PACKAGE", 25, 0}) {
 		t.Fatalf("object constraints args were not normalized: %#v", query.Args)
 	}
 }
@@ -2650,14 +2922,14 @@ func TestListSessionUserObjectsQueryUsesUserDictionary(t *testing.T) {
 	})
 	sqlText := strings.ToUpper(query.SQL)
 
-	if !strings.Contains(sqlText, "USER_TABLES") || !strings.Contains(sqlText, "USER_OBJECTS") {
+	if !strings.Contains(sqlText, "USER_OBJECTS") {
 		t.Fatalf("session-user object listing should use USER_* dictionaries, got: %s", query.SQL)
 	}
 	if strings.Contains(sqlText, "ALL_TABLES") || strings.Contains(sqlText, "ALL_OBJECTS") {
 		t.Fatalf("session-user object listing should avoid ALL_* dictionaries, got: %s", query.SQL)
 	}
-	if !strings.Contains(sqlText, "USER_SYNONYMS") {
-		t.Fatalf("session-user object listing should include owned synonyms, got: %s", query.SQL)
+	if strings.Contains(sqlText, "USER_TABLES") || strings.Contains(sqlText, "USER_SYNONYMS") || strings.Contains(sqlText, "USER_INDEXES") {
+		t.Fatalf("routine-only listing should avoid unrelated dictionaries, got: %s", query.SQL)
 	}
 	if strings.Contains(sqlText, "OWNER =") {
 		t.Fatalf("session-user object listing should not add owner predicates, got: %s", query.SQL)
@@ -2688,13 +2960,13 @@ func TestListObjectsQuerySupportsSynonymOnlyFiltering(t *testing.T) {
 	})
 	sqlText := strings.ToUpper(query.SQL)
 
-	if !strings.Contains(sqlText, "FROM ALL_SYNONYMS") || !strings.Contains(sqlText, "S.OWNER = :3") {
+	if !strings.Contains(sqlText, "FROM ALL_SYNONYMS") || !strings.Contains(sqlText, "S.OWNER = :1") {
 		t.Fatalf("cross-schema synonym listing should use the selected owner, got: %s", query.SQL)
 	}
-	if !strings.Contains(sqlText, "OBJECT_TYPE IN (:6)") {
+	if !strings.Contains(sqlText, "OBJECT_TYPE IN (:3)") {
 		t.Fatalf("synonym filtering should be pushed into the constrained query, got: %s", query.SQL)
 	}
-	if len(query.Args) != 8 || query.Args[2] != "AP" || query.Args[3] != "AP" || query.Args[4] != "%S%P%E%C%" || query.Args[5] != "SYNONYM" || query.Args[6] != 30 || query.Args[7] != 20 {
+	if !reflect.DeepEqual(query.Args, []any{"AP", "%S%P%E%C%", "SYNONYM", 30, 20}) {
 		t.Fatalf("unexpected synonym query args: %#v", query.Args)
 	}
 }
@@ -2702,8 +2974,8 @@ func TestListObjectsQuerySupportsSynonymOnlyFiltering(t *testing.T) {
 func TestListObjectsPagesSameNameTypeAndBodyUnderExactQuotedOwner(t *testing.T) {
 	const owner = " Mixed Owner "
 	steps := []oracleViewSourceQueryStep{
-		{queryContains: "END, OBJECT_NAME, OBJECT_TYPE", columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME"}, args: []driver.Value{"MIXED OWNER", "MIXED OWNER", "MIXED OWNER", owner, "%T%Y%P%E%", "TYPE", "TYPE_BODY", int64(1), int64(0)}, rows: [][]driver.Value{{"Mixed Type", "TYPE", nil, nil, nil}}},
-		{queryContains: "END, OBJECT_NAME, OBJECT_TYPE", columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME"}, args: []driver.Value{"MIXED OWNER", "MIXED OWNER", "MIXED OWNER", owner, "%T%Y%P%E%", "TYPE", "TYPE_BODY", int64(2), int64(1)}, rows: [][]driver.Value{{"Mixed Type", "TYPE_BODY", nil, nil, nil}}},
+		{queryContains: "END, OBJECT_NAME, OBJECT_TYPE", columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME", "OBJECT_STATUS", "CREATED_AT", "UPDATED_AT"}, args: []driver.Value{owner, "%T%Y%P%E%", "TYPE", "TYPE_BODY", int64(1), int64(0)}, rows: [][]driver.Value{{"Mixed Type", "TYPE", nil, nil, nil, "VALID", "2026-03-01 10:00:00", "2026-03-02 11:00:00"}}},
+		{queryContains: "END, OBJECT_NAME, OBJECT_TYPE", columns: []string{"OBJECT_NAME", "OBJECT_TYPE", "COMMENTS", "PARENT_SCHEMA", "PARENT_NAME", "OBJECT_STATUS", "CREATED_AT", "UPDATED_AT"}, args: []driver.Value{owner, "%T%Y%P%E%", "TYPE", "TYPE_BODY", int64(2), int64(1)}, rows: [][]driver.Value{{"Mixed Type", "TYPE_BODY", nil, nil, nil, "INVALID", "2026-03-01 10:00:00", "2026-03-03 12:00:00"}}},
 	}
 	db, scripted := openOracleViewSourceTestDB(t, steps)
 	s := newServer()
@@ -2746,8 +3018,13 @@ func TestOracleListTriggersSQLLoadsSourceWithoutLongColumns(t *testing.T) {
 	if strings.Contains(sqlText, "TRIGGER_BODY") {
 		t.Fatalf("trigger listing should avoid Oracle LONG trigger bodies, got: %s", oracleListTriggersSQL)
 	}
-	if !strings.Contains(sqlText, "T.OWNER = :1") || !strings.Contains(sqlText, "T.TABLE_NAME = :2") {
-		t.Fatalf("trigger listing should stay scoped to the selected schema and table, got: %s", oracleListTriggersSQL)
+	// Strict TABLE_OWNER scoping matches every sibling trigger path (the Rust
+	// reader, the Java agent, the DDL loader in this file, DBeaver) and keeps
+	// oracle_table_triggers' inventory OWNER match intact; an OR OWNER branch
+	// would list same-named tables in other schemas and then hard-fail that
+	// inventory check (#13498 review).
+	if !strings.Contains(sqlText, "T.TABLE_OWNER = :1") || !strings.Contains(sqlText, "T.TABLE_NAME = :2") || strings.Contains(sqlText, "T.OWNER = :1") {
+		t.Fatalf("trigger listing should scope strictly by the base table owner and table, got: %s", oracleListTriggersSQL)
 	}
 }
 
@@ -2893,12 +3170,85 @@ func TestOracleCompletionSynonymTargetsQueryIsBoundedToCandidates(t *testing.T) 
 	query := oracleCompletionSynonymTargetsQuery([]oracleCompletionSynonymTarget{{Owner: "DBX_TEST", Name: "DEPT_DICT"}, {Owner: "HR", Name: "EMP_VIEW"}}, []string{"'TABLE'", "'VIEW'"})
 	sqlText := strings.ToUpper(query.SQL)
 
-	if !strings.Contains(sqlText, "O.OBJECT_TYPE IN ('TABLE','VIEW')") || !strings.Contains(sqlText, "(O.OWNER = :1 AND O.OBJECT_NAME = :2)") || !strings.Contains(sqlText, "(O.OWNER = :3 AND O.OBJECT_NAME = :4)") {
-		t.Fatalf("synonym target validation should query only returned targets: %s", query.SQL)
+	if !strings.Contains(sqlText, "SELECT DISTINCT O.OWNER, O.OBJECT_NAME, O.OBJECT_TYPE") || !strings.Contains(sqlText, "O.OBJECT_TYPE IN ('TABLE','VIEW')") || !strings.Contains(sqlText, "(O.OWNER = :1 AND O.OBJECT_NAME = :2)") || !strings.Contains(sqlText, "(O.OWNER = :3 AND O.OBJECT_NAME = :4)") {
+		t.Fatalf("synonym target validation should query only returned targets and keep their object types: %s", query.SQL)
 	}
 	wantArgs := []any{"DBX_TEST", "DEPT_DICT", "HR", "EMP_VIEW"}
 	if !reflect.DeepEqual(query.Args, wantArgs) {
 		t.Fatalf("unexpected synonym target args: %#v", query.Args)
+	}
+}
+
+func TestOracleCompletionSynonymCandidatesCarryTargetIdentity(t *testing.T) {
+	request := completionAssistantRequest{
+		Database:    "XE",
+		Schema:      "APP",
+		ObjectKinds: []string{"table", "view"},
+		Mask:        "DEPT",
+		MatchMode:   "prefix",
+	}
+	mainQuery := oracleCompletionTablesQuery(request, "APP", 31)
+	targetQuery := oracleCompletionSynonymTargetsQuery(
+		[]oracleCompletionSynonymTarget{{Owner: "APP", Name: "DEPT_VIEW"}, {Owner: "APP", Name: "DEPT_TABLE"}},
+		oracleCompletionTableObjectTypes(request.ObjectKinds),
+	)
+	driverValues := func(args []any) []driver.Value {
+		values := make([]driver.Value, len(args))
+		for index, arg := range args {
+			converted, err := driver.DefaultParameterConverter.ConvertValue(arg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values[index] = converted
+		}
+		return values
+	}
+	db, _ := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
+		{
+			queryContains: "ALL_SYNONYMS",
+			args:          driverValues(mainQuery.Args),
+			columns:       []string{"OWNER", "OBJECT_NAME", "OBJECT_TYPE", "TARGET_OWNER", "TARGET_NAME"},
+			rows: [][]driver.Value{
+				{"APP", "DEPT_VIEW_SYN", "SYNONYM", "APP", "DEPT_VIEW"},
+				{"APP", "DEPT_TABLE_SYN", "SYNONYM", "APP", "DEPT_TABLE"},
+				{"APP", "DEPT_PLAIN_VIEW", "VIEW", nil, nil},
+			},
+		},
+		{
+			queryContains: "SELECT DISTINCT o.OWNER, o.OBJECT_NAME, o.OBJECT_TYPE",
+			args:          driverValues(targetQuery.Args),
+			columns:       []string{"OWNER", "OBJECT_NAME", "OBJECT_TYPE"},
+			rows: [][]driver.Value{
+				{"APP", "DEPT_VIEW", "VIEW"},
+				{"APP", "DEPT_TABLE", "TABLE"},
+			},
+		},
+	})
+	server := newServer()
+	server.db = db
+
+	response, err := server.completionAssistantTables(request, "APP", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]completionAssistantCandidate{}
+	for _, candidate := range response.Candidates {
+		byName[candidate.Name] = candidate
+	}
+	viewSynonym, ok := byName["DEPT_VIEW_SYN"]
+	if !ok || viewSynonym.TargetType == nil || *viewSynonym.TargetType != "VIEW" || viewSynonym.TargetName == nil || *viewSynonym.TargetName != "DEPT_VIEW" || viewSynonym.TargetSchema == nil || *viewSynonym.TargetSchema != "APP" {
+		t.Fatalf("synonym to a view lost its target identity: %#v", viewSynonym)
+	}
+	if viewSynonym.Kind != "table" || viewSynonym.DataType == nil || *viewSynonym.DataType != "SYNONYM" {
+		t.Fatalf("synonym completion should keep its own kind but name the resolved target: %#v", viewSynonym)
+	}
+	tableSynonym, ok := byName["DEPT_TABLE_SYN"]
+	if !ok || tableSynonym.TargetType == nil || *tableSynonym.TargetType != "TABLE" || tableSynonym.TargetName == nil || *tableSynonym.TargetName != "DEPT_TABLE" {
+		t.Fatalf("synonym to a table lost its target identity: %#v", tableSynonym)
+	}
+	plainView, ok := byName["DEPT_PLAIN_VIEW"]
+	if !ok || plainView.Kind != "view" || plainView.TargetName != nil || plainView.TargetType != nil {
+		t.Fatalf("plain view must not gain a synonym target: %#v", plainView)
 	}
 }
 
@@ -3323,7 +3673,7 @@ func TestIsOracleExtprocAgentFailure(t *testing.T) {
 	}
 }
 
-func TestOracleExtprocFallbackSQL(t *testing.T) {
+func TestOracleGeometryFunctionFallbackSQL(t *testing.T) {
 	sdeColumns := func(schema, table string) ([]oracleColumnMeta, error) {
 		return []oracleColumnMeta{
 			{Name: "ID", DataType: "NUMBER"},
@@ -3331,7 +3681,7 @@ func TestOracleExtprocFallbackSQL(t *testing.T) {
 		}, nil
 	}
 	t.Run("returns placeholder projection for extproc failure", func(t *testing.T) {
-		sqlText, ok := oracleExtprocFallbackSQL(
+		sqlText, ok := oracleGeometryFunctionFallbackSQL(
 			`SELECT * FROM SDE.TEST_GEOM`,
 			sdeColumns,
 			errors.New("ORA-28595: Extproc agent: Invalid DLL Path"),
@@ -3347,7 +3697,7 @@ func TestOracleExtprocFallbackSQL(t *testing.T) {
 		}
 	})
 	t.Run("keeps ST_AsText error for unrelated failures", func(t *testing.T) {
-		sqlText, ok := oracleExtprocFallbackSQL(
+		sqlText, ok := oracleGeometryFunctionFallbackSQL(
 			`SELECT * FROM SDE.TEST_GEOM`,
 			sdeColumns,
 			errors.New("ORA-12170: TNS:Connect timeout occurred"),
@@ -3357,7 +3707,7 @@ func TestOracleExtprocFallbackSQL(t *testing.T) {
 		}
 	})
 	t.Run("no fallback without rewriteable columns", func(t *testing.T) {
-		sqlText, ok := oracleExtprocFallbackSQL(
+		sqlText, ok := oracleGeometryFunctionFallbackSQL(
 			`SELECT * FROM SDE.TEST_GEOM`,
 			func(schema, table string) ([]oracleColumnMeta, error) {
 				return []oracleColumnMeta{{Name: "ID", DataType: "NUMBER"}}, nil
@@ -3369,7 +3719,7 @@ func TestOracleExtprocFallbackSQL(t *testing.T) {
 		}
 	})
 	t.Run("no fallback when column metadata fails", func(t *testing.T) {
-		sqlText, ok := oracleExtprocFallbackSQL(
+		sqlText, ok := oracleGeometryFunctionFallbackSQL(
 			`SELECT * FROM SDE.TEST_GEOM`,
 			func(schema, table string) ([]oracleColumnMeta, error) {
 				return nil, errors.New("ORA-00942: table or view does not exist")
@@ -3769,6 +4119,68 @@ func TestGetObjectSourceReturnsEmptyWhenAggregatedSourceIsNull(t *testing.T) {
 	}
 }
 
+func TestGetObjectSourceFallsBackWhenOracleAggregationDropsWhitespace(t *testing.T) {
+	// XMLAGG discards text nodes that are only whitespace, so a blank line inside a
+	// large body disappears from the aggregate without any SQL error. The dictionary's
+	// SUM(LENGTH4(TEXT)) still counts it, and that difference must send the read back
+	// through the row-by-row path instead of returning a shortened definition.
+	const firstLine = "PROCEDURE DBX_SOURCE_BLANK AS\n"
+	const blankLine = "\n"
+	const lastLine = "BEGIN NULL; END;"
+	const full = firstLine + blankLine + lastLine
+	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
+		{
+			queryContains: "DBMS_XMLGEN.CONVERT",
+			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_BLANK", "PROCEDURE"},
+			columns:       []string{"SOURCE", "SOURCE_CHARS"},
+			rows:          [][]driver.Value{{firstLine + lastLine, int64(utf8.RuneCountInString(full))}},
+		},
+		{
+			queryContains: "SELECT TEXT",
+			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_BLANK", "PROCEDURE"},
+			rows:          [][]driver.Value{{firstLine}, {blankLine}, {lastLine}},
+		},
+	})
+	s := newServer()
+	s.db = db
+
+	result, err := s.getObjectSource("DBX_TEST", "DBX_SOURCE_BLANK", "PROCEDURE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["source"] != full {
+		t.Fatalf("blank line was not restored: %q", result["source"])
+	}
+	if scripted.next != len(scripted.steps) {
+		t.Fatalf("expected %d queries, got %d", len(scripted.steps), scripted.next)
+	}
+}
+
+func TestGetObjectSourceKeepsAggregateWhenCharacterCountsAgree(t *testing.T) {
+	const source = "PROCEDURE DBX_SOURCE_EXACT AS\nBEGIN NULL; END;"
+	db, scripted := openOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{
+		{
+			queryContains: "DBMS_XMLGEN.CONVERT",
+			args:          []driver.Value{"DBX_TEST", "DBX_SOURCE_EXACT", "PROCEDURE"},
+			columns:       []string{"SOURCE", "SOURCE_CHARS"},
+			rows:          [][]driver.Value{{source, int64(utf8.RuneCountInString(source))}},
+		},
+	})
+	s := newServer()
+	s.db = db
+
+	result, err := s.getObjectSource("DBX_TEST", "DBX_SOURCE_EXACT", "PROCEDURE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["source"] != source {
+		t.Fatalf("unexpected aggregated source: %#v", result)
+	}
+	if scripted.next != 1 {
+		t.Fatalf("matching counts must not trigger the row fallback; got %d queries", scripted.next)
+	}
+}
+
 func TestGetObjectSourceFallsBackWhenOracleAggregationFails(t *testing.T) {
 	const firstLine = "PROCEDURE DBX_SOURCE_FALLBACK AS\n"
 	const secondLine = "BEGIN NULL; END;"
@@ -3976,9 +4388,30 @@ func (c *oracleViewSourceConn) QueryContext(
 	if len(columns) == 0 {
 		columns = []string{"SOURCE"}
 	}
+	rows := step.rows
+	if strings.Contains(query, "DBMS_XMLGEN.CONVERT") && len(columns) == 1 {
+		// The aggregate reader also asks for the dictionary's own character count so
+		// it can detect XML whitespace loss. Scripted sources are trusted by default;
+		// a step that wants the mismatch path declares SOURCE_CHARS itself.
+		columns = []string{"SOURCE", "SOURCE_CHARS"}
+		rows = make([][]driver.Value, len(step.rows))
+		for index, row := range step.rows {
+			expanded := append([]driver.Value{}, row...)
+			if len(expanded) == 0 {
+				rows[index] = expanded
+				continue
+			}
+			if text, ok := expanded[0].(string); ok {
+				expanded = append(expanded, int64(utf8.RuneCountInString(text)))
+			} else {
+				expanded = append(expanded, nil)
+			}
+			rows[index] = expanded
+		}
+	}
 	return &oracleViewSourceRows{
 		columns:          columns,
-		values:           step.rows,
+		values:           rows,
 		nextErr:          step.nextErr,
 		nextPanicText:    step.nextPanicText,
 		columnsPanicText: step.columnsPanicText,
@@ -4279,10 +4712,10 @@ func TestOracleQueryRowsFallsBackToPlaceholderOnExtprocFailure(t *testing.T) {
 		{queryContains: "SDE.ST_AsText", args: []driver.Value{}, err: errors.New("ORA-28595: Extproc agent: Invalid DLL Path")},
 		metadataStep,
 		{
-			queryContains: "'<ST_GEOMETRY>'",
+			queryContains: `SELECT "ID", CASE WHEN "GEOM" IS NULL THEN NULL ELSE '<ST_GEOMETRY>' END AS "GEOM" FROM SDE.TEST_GEOM`,
 			args:          []driver.Value{},
-			columns:       []string{"ID", "GEOM", "__DBX_LARGE_VALUE_BYTES_C_1"},
-			rows:          [][]driver.Value{{int64(1), "<ST_GEOMETRY>", "D:1"}},
+			columns:       []string{"ID", "GEOM"},
+			rows:          [][]driver.Value{{int64(1), "<ST_GEOMETRY>"}},
 		},
 	})
 	s := newServer()
@@ -4292,23 +4725,16 @@ func TestOracleQueryRowsFallsBackToPlaceholderOnExtprocFailure(t *testing.T) {
 		t.Fatalf("expected placeholder fallback to serve rows, got %v", err)
 	}
 	defer rows.Close()
-	columns, err := rows.Columns()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(columns, []string{"ID", "GEOM", "__DBX_LARGE_VALUE_BYTES_C_1"}) {
-		t.Fatalf("unexpected placeholder columns: %v", columns)
-	}
 	if !rows.Next() {
 		t.Fatalf("expected one placeholder row, got %v", rows.Err())
 	}
 	var id int64
-	var geom, marker string
-	if err := rows.Scan(&id, &geom, &marker); err != nil {
+	var geom string
+	if err := rows.Scan(&id, &geom); err != nil {
 		t.Fatal(err)
 	}
-	if id != 1 || geom != "<ST_GEOMETRY>" || marker != "D:1" {
-		t.Fatalf("unexpected placeholder row: %v %v %v", id, geom, marker)
+	if id != 1 || geom != "<ST_GEOMETRY>" {
+		t.Fatalf("unexpected placeholder row: %v %v", id, geom)
 	}
 }
 
@@ -5481,5 +5907,340 @@ func TestOraclePlanTableNamePrefersSessionUserTable(t *testing.T) {
 				t.Fatalf("oraclePlanTableName() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEffectiveConnectTimeout(t *testing.T) {
+	cases := []struct {
+		name     string
+		secs     int
+		fallback time.Duration
+		want     time.Duration
+	}{
+		{name: "missing config keeps the caller default", secs: 0, fallback: 15 * time.Second, want: 15 * time.Second},
+		{name: "negative config keeps the caller default", secs: -1, fallback: 5 * time.Second, want: 5 * time.Second},
+		{name: "configured value beats the legacy default", secs: 60, fallback: 5 * time.Second, want: 60 * time.Second},
+		{name: "configured value is clamped to the shared maximum", secs: 500, fallback: 15 * time.Second, want: 300 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := connectParams{ConnectTimeoutSecs: tc.secs}
+			if got := params.effectiveConnectTimeout(tc.fallback); got != tc.want {
+				t.Fatalf("effectiveConnectTimeout() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecodeParamsKeepsConfiguredConnectTimeout(t *testing.T) {
+	var params connectParams
+	if err := decodeParams(map[string]json.RawMessage{
+		"connect_timeout_secs": json.RawMessage(`45`),
+	}, &params); err != nil {
+		t.Fatalf("decodeParams() error: %v", err)
+	}
+	if got := params.effectiveConnectTimeout(defaultOracleConnectTimeout); got != 45*time.Second {
+		t.Fatalf("config timeout = %v, want 45s", got)
+	}
+}
+
+// A listener that accepts but never speaks the Oracle protocol keeps the
+// handshake blocked, so the only way test_connection can finish in ~1s is the
+// configured budget overriding the legacy 5s default.
+func TestTestConnectionHonorsConfiguredTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	params := map[string]json.RawMessage{
+		"host":                 json.RawMessage(`"127.0.0.1"`),
+		"port":                 json.RawMessage(strconv.Itoa(port)),
+		"database":             json.RawMessage(`"ORCLPDB1"`),
+		"username":             json.RawMessage(`"u"`),
+		"password":             json.RawMessage(`"p"`),
+		"connect_timeout_secs": json.RawMessage(`1`),
+	}
+	started := time.Now()
+	if _, _, err := newServer().dispatch("test_connection", params); err == nil {
+		t.Fatal("test_connection against a silent listener must fail")
+	}
+	elapsed := time.Since(started)
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("test_connection returned after %v, want it to wait for the configured 1s budget", elapsed)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("test_connection waited %v, want about the configured 1s budget", elapsed)
+	}
+}
+
+// connect is the entry the desktop app uses and has its own 15s legacy
+// default, so the same silent listener has to prove that path honors the
+// configured budget too.
+func TestConnectHonorsConfiguredTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	params := map[string]json.RawMessage{
+		"host":                 json.RawMessage(`"127.0.0.1"`),
+		"port":                 json.RawMessage(strconv.Itoa(port)),
+		"database":             json.RawMessage(`"ORCLPDB1"`),
+		"username":             json.RawMessage(`"u"`),
+		"password":             json.RawMessage(`"p"`),
+		"connect_timeout_secs": json.RawMessage(`1`),
+	}
+	started := time.Now()
+	if _, _, err := newServer().dispatch("connect", params); err == nil {
+		t.Fatal("connect against a silent listener must fail")
+	}
+	elapsed := time.Since(started)
+	if elapsed < 900*time.Millisecond {
+		t.Fatalf("connect returned after %v, want it to wait for the configured 1s budget", elapsed)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("connect waited %v, want about the configured 1s budget", elapsed)
+	}
+}
+
+func TestBuildDSNCarriesConfiguredConnectTimeout(t *testing.T) {
+	dsn := buildDSN(connectParams{
+		Host:               "db.example.com",
+		Port:               1521,
+		Database:           "XE",
+		Username:           "scott",
+		Password:           "tiger",
+		ConnectTimeoutSecs: 120,
+	})
+	config, err := configurations.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("go-ora rejected the generated DSN: %v (dsn: %s)", err, dsn)
+	}
+	if config.SessionInfo.ConnectTimeout != 120*time.Second {
+		t.Fatalf("thin driver connect timeout = %v, want 120s; dsn: %s", config.SessionInfo.ConnectTimeout, dsn)
+	}
+}
+
+func TestBuildDSNPreservesUserConnectTimeout(t *testing.T) {
+	cases := map[string]connectParams{
+		"url params": {
+			Host: "h", Port: 1521, Database: "XE", Username: "u", Password: "p",
+			URLParams:          "CONNECTION+TIMEOUT=5",
+			ConnectTimeoutSecs: 120,
+		},
+		"connect timeout alias": {
+			Host: "h", Port: 1521, Database: "XE", Username: "u", Password: "p",
+			URLParams:          "CONNECT_TIMEOUT=6",
+			ConnectTimeoutSecs: 120,
+		},
+		"underscore alias is promoted": {
+			Host: "h", Port: 1521, Database: "XE", Username: "u", Password: "p",
+			URLParams:          "CONNECTION_TIMEOUT=7",
+			ConnectTimeoutSecs: 120,
+		},
+		"oracle url": {
+			ConnectionString:   "oracle://scott:tiger@db.example.com:1521/ORCLPDB1?CONNECTION+TIMEOUT=5",
+			ConnectTimeoutSecs: 120,
+		},
+	}
+	want := map[string]time.Duration{
+		"url params":                   5 * time.Second,
+		"connect timeout alias":        6 * time.Second,
+		"underscore alias is promoted": 7 * time.Second,
+		"oracle url":                   5 * time.Second,
+	}
+	for name, params := range cases {
+		t.Run(name, func(t *testing.T) {
+			dsn := buildDSN(params)
+			config, err := configurations.ParseConfig(dsn)
+			if err != nil {
+				t.Fatalf("go-ora rejected the generated DSN: %v (dsn: %s)", err, dsn)
+			}
+			if config.SessionInfo.ConnectTimeout != want[name] {
+				t.Fatalf("user connect timeout = %v, want %v preserved; dsn: %s", config.SessionInfo.ConnectTimeout, want[name], dsn)
+			}
+		})
+	}
+}
+
+func TestListIndexesRetriesWithoutVisibilityColumnOnOracle10g(t *testing.T) {
+	indexColumns := []string{
+		"INDEX_NAME", "COLUMN_NAME", "UNIQUENESS", "IS_PRIMARY", "INDEX_TYPE",
+		"PARTITIONED", "VISIBILITY", "DESCEND", "COLUMN_EXPRESSION", "COLUMN_POSITION", "OWNER",
+	}
+	indexRows := [][]driver.Value{{
+		"IDX_ORDERS_DATE", "ORDER_DATE", "NONUNIQUE", int64(0), "NORMAL",
+		"NO", "VISIBLE", "ASC", nil, int64(1), "HR",
+	}}
+	steps := []oracleViewSourceQueryStep{
+		{
+			queryContains: "ALL_INDEXES",
+			args:          []driver.Value{"HR", "T_ORDERS"},
+			err:           errors.New(`ORA-00904: "I"."VISIBILITY": invalid identifier`),
+		},
+		{queryContains: "ALL_INDEXES", args: []driver.Value{"HR", "T_ORDERS"}, columns: indexColumns, rows: indexRows},
+	}
+	db, scripted := openGuardedOracleViewSourceTestDB(t, steps)
+	s := newServer()
+	s.db = db
+
+	indexes, err := s.listIndexesWithIdentity("HR", "T_ORDERS", true)
+	if err != nil {
+		t.Fatalf("expected the index list to load after the visible-only retry, got %v", err)
+	}
+	if len(indexes) != 1 {
+		t.Fatalf("expected one index, got %#v", indexes)
+	}
+	if indexes[0].Visibility == nil || *indexes[0].Visibility != "VISIBLE" {
+		t.Fatalf("expected the retried index to be visible, got %#v", indexes[0].Visibility)
+	}
+	if scripted.next != len(steps) {
+		t.Fatalf("expected both scripted queries, ran %d", scripted.next)
+	}
+
+	// The dictionary rejection is remembered, so the next table does not pay for it again.
+	db2, scripted2 := openGuardedOracleViewSourceTestDB(t, []oracleViewSourceQueryStep{{
+		queryContains: "ALL_INDEXES",
+		args:          []driver.Value{"HR", "T_CUSTOMERS"},
+		columns:       indexColumns,
+		rows:          indexRows,
+	}})
+	s.db = db2
+	if _, err := s.listIndexesWithIdentity("HR", "T_CUSTOMERS", true); err != nil {
+		t.Fatalf("expected the cached fallback to load, got %v", err)
+	}
+	if scripted2.next != 1 {
+		t.Fatalf("expected a single query once the fallback is cached, ran %d", scripted2.next)
+	}
+}
+
+func TestIndexVisibilityFallbackIsResetForTheNextConnection(t *testing.T) {
+	s := newServer()
+	if column := s.indexVisibilityColumn(); column != "i.VISIBILITY" {
+		t.Fatalf("expected the modern column by default, got %q", column)
+	}
+	s.markIndexVisibilityUnsupported()
+	if column := s.indexVisibilityColumn(); column != "'VISIBLE' AS VISIBILITY" {
+		t.Fatalf("expected the 10g fallback after the dictionary rejection, got %q", column)
+	}
+	s.resetIndexVisibility()
+	if column := s.indexVisibilityColumn(); column != "i.VISIBILITY" {
+		t.Fatalf("expected the modern column after reconnecting, got %q", column)
+	}
+}
+
+func TestIndexVisibilityMissingOnlyMatchesTheVisibilityColumn(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "no error", err: nil, want: false},
+		{
+			name: "quoted table qualified column",
+			err:  errors.New(`ORA-00904: "I"."VISIBILITY": invalid identifier`),
+			want: true,
+		},
+		{
+			name: "quoted bare column",
+			err:  errors.New(`ORA-00904: "VISIBILITY": invalid identifier`),
+			want: true,
+		},
+		{
+			name: "unquoted column",
+			err:  errors.New("ORA-00904: VISIBILITY: invalid identifier"),
+			want: true,
+		},
+		{
+			name: "sibling column whose name starts with the word",
+			err:  errors.New(`ORA-00904: "I"."VISIBILITY_FLAG": invalid identifier`),
+			want: false,
+		},
+		{
+			name: "unquoted column whose name ends with the word",
+			err:  errors.New("ORA-00904: OTHER_VISIBILITY: invalid identifier"),
+			want: false,
+		},
+		{
+			name: "visibility is the qualifier, not the rejected column",
+			err:  errors.New(`ORA-00904: "VISIBILITY"."STATUS": invalid identifier`),
+			want: false,
+		},
+		{
+			name: "other rejected column",
+			err:  errors.New(`ORA-00904: "I"."STATUS": invalid identifier`),
+			want: false,
+		},
+		{
+			name: "network error mentioning visibility",
+			err:  errors.New("ORA-12541: TNS:no listener (VISIBILITY probe)"),
+			want: false,
+		},
+	}
+	for _, testCase := range cases {
+		if got := indexVisibilityMissing(testCase.err); got != testCase.want {
+			t.Fatalf("%s: indexVisibilityMissing(%v) = %v, want %v", testCase.name, testCase.err, got, testCase.want)
+		}
+	}
+}
+
+// The unique-index metadata reader is the second caller of queryIndexMetadata, so
+// it has to inherit the same one-shot fallback instead of aborting the constraint
+// list on 10g.
+func TestUniqueIndexMetadataRetriesWithoutVisibilityColumnOnOracle10g(t *testing.T) {
+	const schema = "HR"
+	const table = "USERS"
+	indexColumns := []string{"OWNER", "TABLE_OWNER", "TABLE_NAME", "INDEX_TYPE", "UNIQUENESS", "STATUS", "PARTITIONED", "VISIBILITY", "SECONDARY", "COLUMN_NAME", "DESCEND", "COLUMN_EXPRESSION", "COLUMN_POSITION"}
+	steps := []oracleViewSourceQueryStep{
+		{
+			queryContains: "FROM ALL_CONSTRAINTS ac",
+			args:          []driver.Value{schema, table},
+			columns:       []string{"CONSTRAINT_NAME", "CONSTRAINT_TYPE", "SEARCH_CONDITION", "GENERATED", "STATUS", "DEFERRABLE", "DEFERRED", "VALIDATED", "RELY", "INDEX_OWNER", "INDEX_NAME", "COLUMN_NAME", "POSITION", "NULLABLE"},
+			rows:          [][]driver.Value{{"UQ_USERS_EMAIL", "U", nil, "USER NAME", "ENABLED", "NOT DEFERRABLE", "IMMEDIATE", "VALIDATED", nil, schema, "UQ_USERS_EMAIL", "EMAIL", int64(1), "Y"}},
+		},
+		{
+			queryContains: "i.VISIBILITY",
+			args:          []driver.Value{schema, "UQ_USERS_EMAIL", schema, table},
+			err:           errors.New(`ORA-00904: "I"."VISIBILITY": invalid identifier`),
+		},
+		{
+			queryContains: "'VISIBLE' AS VISIBILITY",
+			args:          []driver.Value{schema, "UQ_USERS_EMAIL", schema, table},
+			columns:       indexColumns,
+			rows:          [][]driver.Value{{schema, schema, table, "NORMAL", "UNIQUE", "VALID", "NO", "VISIBLE", nil, "EMAIL", "ASC", nil, int64(1)}},
+		},
+		{
+			queryContains: "SELECT COUNT(*) FROM ALL_CONSTRAINTS",
+			args:          []driver.Value{schema, table, schema, "UQ_USERS_EMAIL"},
+			columns:       []string{"COUNT(*)"},
+			rows:          [][]driver.Value{{int64(1)}},
+		},
+	}
+	db, scripted := openOracleViewSourceTestDB(t, steps)
+	s := newServer()
+	s.db = db
+
+	constraints, err := s.listConstraints(schema, table)
+	if err != nil {
+		t.Fatalf("expected the constraint list to load after the visible-only retry, got %v", err)
+	}
+	if len(constraints) != 1 || constraints[0].OracleMetadata == nil || constraints[0].OracleMetadata.Index == nil {
+		t.Fatalf("expected one constraint carrying index metadata, got %#v", constraints)
+	}
+	index := constraints[0].OracleMetadata.Index
+	if !index.MetadataComplete {
+		t.Fatalf("expected complete index metadata, got %#v", index)
+	}
+	if index.Visibility != "VISIBLE" {
+		t.Fatalf("expected the retried index to be visible, got %q", index.Visibility)
+	}
+	if !reflect.DeepEqual(index.Columns, []string{"EMAIL"}) {
+		t.Fatalf("expected the index column list to survive the retry, got %#v", index.Columns)
+	}
+	if scripted.next != len(steps) {
+		t.Fatalf("expected %d scripted queries, ran %d", len(steps), scripted.next)
 	}
 }
