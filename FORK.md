@@ -114,7 +114,7 @@ autoUpdateApp: false,
 
 | 文件 | 内容 |
 |------|------|
-| `crates/dbx-core/src/local_pg.rs` | 核心模块：`POSTGRES_USER` 环境变量存在时，幂等播种/升级 "Local PostgreSQL" 连接（socket host + 空密码，凭据不落盘） |
+| `crates/dbx-core/src/local_pg.rs` | 核心模块：`POSTGRES_USER` 环境变量存在时，幂等播种/升级 "Local PostgreSQL" 连接（socket host + 空密码，凭据不落盘；host/port/user/db 任一偏离出厂值，下次启动刷回） |
 | `crates/dbx-core/src/lib.rs` | `pub mod local_pg;`（跟在 `pub mod db;` 后） |
 | `crates/dbx-web/src/main.rs` | 启动钩子：`Storage::open_unmigrated(...).with_secret_key_policy(ManagedDataDir)` 之后调用（钩子只写空凭据，pre-migration 写入安全） |
 | `crates/dbx-types/src/models/connection.rs` | `postgres_socket_url`：PG 连接串 host 以 `/` 开头时走 socket |
@@ -134,7 +134,9 @@ JSON 迁移已归迁移门禁管。
 `postgres_connection_url` 按 `#` 切 query，后续参数全部丢失）；`postgres_socket_url` 另显式
 传递 `port`（tokio-postgres 按 `{dir}/.s.PGSQL.{port}` 定位 socket 文件，丢弃会静默回落 5432）。
 **sslmode 未知值策略（fail-closed）**：空值/裸键=无意图，丢弃走默认注入；未知非空值
-（如拼错的 `verify-ful`）**原样透传**，由下游以 invalid sslmode 明确报错——绝不静默降级
+（如拼错的 `verify-ful`）**原样透传**（保持原始百分号编码，只 trim + 转小写——2026-12-17 修正：
+此前拼回的是解码后的值，`%26`/`%3D`/`%23` 会被还原成 `&`/`=`/`#`，等于往连接串注入 `hostaddr`
+等参数、绕过同函数对 host/hostaddr/port 的剔除），由下游以 invalid sslmode 明确报错——绝不静默降级
 prefer（否则会以不校验证书甚至明文连上）；`allow`（libpq 合法、tokio 不支持）映射到最近的
 prefer（加密倾向收紧方向）。
 **上游归责**：sslmode 大小写与 `#` 截断上游同样存在，适合上游化；socket 形态整体
@@ -142,7 +144,10 @@ prefer（加密倾向收紧方向）。
 回归测试：dbx-types `postgres_url_params_*` / `postgres_socket_host_*` /
 `postgres_tcp_url_canonicalizes_*`，dbx-driver-postgres
 `generated_pg_urls_parse_with_tokio_postgres`（经 `postgres_connection_url` 消毒后的真实
-Config::from_str 解析断言，含 TCP `#` 与 verify-full→require+主机名校验映射）。
+Config::from_str 解析断言，含 TCP `#` 与 verify-full→require+主机名校验映射）、
+`unknown_sslmode_fails_closed_through_driver_sanitize`（未知 sslmode 值经消毒管道后必须被
+tokio 拒绝，编码的分隔符不得变成真实参数，2026-12-17 新增）；dbx-core `local_pg::*`
+（含 `edited_port_resets_to_factory`，2026-12-17 新增）。
 
 ## 7. Docker 构建加固（国内网络）
 
@@ -347,7 +352,7 @@ fork 侧的 `scopedDbName()` / `fallbackKey()` 要重套，且上游**新增的�
    # 名字不含 local_pg/socket 的 4 个 TCP/归一化用例，也跑不到 dbx-driver-postgres 的
    # generated_pg_urls_parse_with_tokio_postgres（包不在 -p 列表、名字也不匹配）
    cargo nextest run -p dbx-core -p dbx-types -p dbx-driver-postgres \
-     -E 'test(local_pg) | test(socket) | test(postgres_url_params) | test(postgres_tcp) | test(generated_pg_urls)'
+     -E 'test(local_pg) | test(socket) | test(postgres_url_params) | test(postgres_tcp) | test(generated_pg_urls) | test(unknown_sslmode)'
    cargo nextest run -p dbx-web
    ```
 4. 全量 vitest 中 `queryStore.*`/`connectionStore.timeout` 等 ~10s 超时用例在本机负载高时会偶发超时，单独重跑即可判定
@@ -358,6 +363,9 @@ fork 侧的 `scopedDbName()` / `fallbackKey()` 要重套，且上游**新增的�
 另：2026-10-29 起官方 dbx-web 测试二进制变大（链接器报 `__eh_frame section too large`），
 `routes::connection` 的 sqlite 加密用例在默认测试线程栈下会 stack overflow（SIGABRT），
 本机跑 `cargo nextest run -p dbx-web` 需前置 `RUST_MIN_STACK=33554432`（32MB）。
+`cargo nextest run -p dbx-core` 全量同理（2026-12-17 实测 13 个用例 SIGABRT，分布在 `data::table_export`、
+`data::transfer`、`ai::agent_tools`，均为 "has overflowed its stack"，加 32MB 栈后全部通过）。
+第 3 步那条过滤命令选中的 20 个 fork 回归用例不受影响，不用前置。
 
 ## 下次合并预判（2026-12-17，基线 v0.6.61 → 官方 main `afd7237a5`）
 

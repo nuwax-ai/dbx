@@ -11188,24 +11188,41 @@ mod tests {
         );
         let socket_url = socket_cfg.connection_url_with_host("/var/run/postgresql", 5433);
         let (parsed, _) = sanitize_and_parse(&socket_url);
-        assert!(matches!(parsed.get_hosts(), [tokio_postgres::config::Host::Unix(_)]), "socket host must dial unix: {socket_url}");
+        assert!(
+            matches!(parsed.get_hosts(), [tokio_postgres::config::Host::Unix(_)]),
+            "socket host must dial unix: {socket_url}"
+        );
         assert_eq!(parsed.get_ports(), &[5433], "non-default port must survive: {socket_url}");
-        assert_eq!(parsed.get_application_name(), Some("my#app"), "post-# param must survive driver sanitize (decoded): {socket_url}");
+        assert_eq!(
+            parsed.get_application_name(),
+            Some("my#app"),
+            "post-# param must survive driver sanitize (decoded): {socket_url}"
+        );
 
         let tcp_hash_cfg = test_config(
             r#"{"id":"t","name":"t","db_type":"postgres","host":"127.0.0.1","port":5432,"username":"app","password":"pw","database":"appdb","url_params":"application_name=my#app"}"#,
         );
         let tcp_hash_url = tcp_hash_cfg.connection_url_with_host("127.0.0.1", 5432);
         let (parsed, _) = sanitize_and_parse(&tcp_hash_url);
-        assert!(matches!(parsed.get_hosts(), [tokio_postgres::config::Host::Tcp(_)]), "tcp host expected: {tcp_hash_url}");
-        assert_eq!(parsed.get_application_name(), Some("my#app"), "tcp post-# param must survive driver sanitize: {tcp_hash_url}");
+        assert!(
+            matches!(parsed.get_hosts(), [tokio_postgres::config::Host::Tcp(_)]),
+            "tcp host expected: {tcp_hash_url}"
+        );
+        assert_eq!(
+            parsed.get_application_name(),
+            Some("my#app"),
+            "tcp post-# param must survive driver sanitize: {tcp_hash_url}"
+        );
 
         let tcp_ssl_cfg = test_config(
             r#"{"id":"t","name":"t","db_type":"postgres","host":"127.0.0.1","port":5432,"username":"app","password":"pw","database":"appdb","url_params":"SSLMode=REQUIRE"}"#,
         );
         let tcp_ssl_url = tcp_ssl_cfg.connection_url_with_host("127.0.0.1", 5432);
         let (parsed, _) = sanitize_and_parse(&tcp_ssl_url);
-        assert!(matches!(parsed.get_ssl_mode(), tokio_postgres::config::SslMode::Require), "mixed-case sslmode must canonicalize: {tcp_ssl_url}");
+        assert!(
+            matches!(parsed.get_ssl_mode(), tokio_postgres::config::SslMode::Require),
+            "mixed-case sslmode must canonicalize: {tcp_ssl_url}"
+        );
 
         // verify-full 在 driver 层映射为 require + 主机名校验;tokio 本身不认识 verify-*
         let verify_cfg = test_config(
@@ -11213,8 +11230,57 @@ mod tests {
         );
         let verify_url = verify_cfg.connection_url_with_host("127.0.0.1", 5432);
         let (parsed, sanitized) = sanitize_and_parse(&verify_url);
-        assert!(matches!(parsed.get_ssl_mode(), tokio_postgres::config::SslMode::Require), "verify-full maps to require: {verify_url}");
-        assert!(!sanitized.accepts_invalid_certs && sanitized.verifies_hostname, "verify-full must verify certs and hostname: {verify_url}");
+        assert!(
+            matches!(parsed.get_ssl_mode(), tokio_postgres::config::SslMode::Require),
+            "verify-full maps to require: {verify_url}"
+        );
+        assert!(
+            !sanitized.accepts_invalid_certs && sanitized.verifies_hostname,
+            "verify-full must verify certs and hostname: {verify_url}"
+        );
+    }
+
+    /// nuwax fork 回归(fail-closed):未知 sslmode 值(拼错的 verify-ful、值里带
+    /// 百分号编码的参数分隔符)经消毒管道后必须被 tokio_postgres 拒绝,绝不静默
+    /// 降级——且归一化保持原始百分号编码,`%26` 不得被解码成参数分隔符把 hostaddr
+    /// 注入连接串(否则绕过 dbx-types 对 host/hostaddr/port 的剔除)。
+    #[test]
+    fn unknown_sslmode_fails_closed_through_driver_sanitize() {
+        fn test_config(json: &str) -> dbx_types::models::connection::ConnectionConfig {
+            serde_json::from_str(json).expect("test pg config json")
+        }
+        fn sanitize(raw: &str) -> PostgresConnectionUrl {
+            postgres_connection_url(raw).expect("driver sanitize must accept")
+        }
+
+        let bogus_cfg = test_config(
+            r#"{"id":"t","name":"t","db_type":"postgres","host":"127.0.0.1","port":5432,"username":"app","password":"pw","database":"appdb","url_params":"sslmode=verify-ful"}"#,
+        );
+        let bogus_url = bogus_cfg.connection_url_with_host("127.0.0.1", 5432);
+        assert_eq!(bogus_url, "postgres://app:pw@127.0.0.1:5432/appdb?sslmode=verify-ful");
+        let sanitized = sanitize(&bogus_url);
+        assert!(
+            tokio_postgres::Config::from_str(&sanitized.url).is_err(),
+            "unknown sslmode must be rejected instead of silently downgraded: {}",
+            sanitized.url
+        );
+
+        let injected_cfg = test_config(
+            r#"{"id":"t","name":"t","db_type":"postgres","host":"127.0.0.1","port":5432,"username":"app","password":"pw","database":"appdb","url_params":"sslmode=x%26hostaddr%3D203.0.113.9"}"#,
+        );
+        let injected_url = injected_cfg.connection_url_with_host("127.0.0.1", 5432);
+        assert_eq!(injected_url, "postgres://app:pw@127.0.0.1:5432/appdb?sslmode=x%26hostaddr%3d203.0.113.9");
+        let sanitized = sanitize(&injected_url);
+        assert!(
+            !sanitized.url.contains("&hostaddr="),
+            "encoded separator must not become a real parameter: {}",
+            sanitized.url
+        );
+        assert!(
+            tokio_postgres::Config::from_str(&sanitized.url).is_err(),
+            "parameter injected inside sslmode must still fail closed: {}",
+            sanitized.url
+        );
     }
 
     fn postgres_numeric_binary(weight: i16, sign: u16, scale: u16, digits: &[u16]) -> Vec<u8> {

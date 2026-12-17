@@ -79,10 +79,12 @@ fn factory_config(user: &str, database: Option<&str>) -> Result<ConnectionConfig
     .map_err(|error| format!("Failed to build local-pg connection config: {error}"))
 }
 
-/// 形态判定含用户名/库名——容器重建换 `POSTGRES_USER/POSTGRES_DB`（dbx.db 在
-/// 卷上留存旧值）时必须刷新，否则 trust 直连因 user 不符而失败。
+/// 形态判定含端口/用户名/库名——容器重建换 `POSTGRES_USER/POSTGRES_DB`（dbx.db 在
+/// 卷上留存旧值）时必须刷新，否则 trust 直连因 user 不符而失败；端口参与 socket 文件
+/// 定位（`{dir}/.s.PGSQL.{port}`），被改掉后会一直拨错 socket，同样刷回出厂值。
 fn is_factory_shape(current: &ConnectionConfig, desired: &ConnectionConfig) -> bool {
     current.host == desired.host
+        && current.port == desired.port
         && current.db_type == desired.db_type
         && current.username == desired.username
         && current.database == desired.database
@@ -203,5 +205,22 @@ mod tests {
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].username, "new-user", "user 随 env 刷新");
         assert_eq!(configs[0].database.as_deref(), Some("d2"));
+    }
+
+    #[tokio::test]
+    async fn edited_port_resets_to_factory() {
+        // socket 文件按 {dir}/.s.PGSQL.{port} 定位:端口被改成 5433 后会一直拨错 socket,
+        // 形态判定含 port——下次启动刷回出厂端口
+        let dir = temp_data_dir("port");
+        let storage = open_storage(&dir).await;
+        ensure_local_pg_with(&storage, "app", Some("appdb")).await.unwrap();
+        let mut configs = storage.load_connections().await.unwrap();
+        configs[0].port = 5433;
+        storage.save_connections(&configs).await.unwrap();
+
+        ensure_local_pg_with(&storage, "app", Some("appdb")).await.unwrap();
+        let configs = storage.load_connections().await.unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].port, 5432, "改掉的端口刷回出厂值");
     }
 }

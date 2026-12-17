@@ -2481,7 +2481,8 @@ fn normalize_postgres_url_params(value: &str, force_tls: bool) -> String {
             // 由下游 tokio 以 invalid sslmode 明确报错——绝不静默降级 prefer
             // (否则 verify-ful 之类拼写错误会以不校验证书甚至明文连上)。
             // allow 为 libpq 合法值而 tokio 不支持,映射到最近的 prefer(加密倾向收紧)。
-            let canonical = percent_decode_str(raw_value).decode_utf8_lossy().trim().to_ascii_lowercase().replace('_', "-");
+            let canonical =
+                percent_decode_str(raw_value).decode_utf8_lossy().trim().to_ascii_lowercase().replace('_', "-");
             match canonical.as_str() {
                 "require" | "required" => parts.push("sslmode=require".to_string()),
                 "prefer" | "preferred" | "allow" => parts.push("sslmode=prefer".to_string()),
@@ -2489,7 +2490,11 @@ fn normalize_postgres_url_params(value: &str, force_tls: bool) -> String {
                 "verify-ca" => parts.push("sslmode=verify-ca".to_string()),
                 "verify-full" | "verify-identity" => parts.push("sslmode=verify-full".to_string()),
                 "" => {}
-                _ => parts.push(format!("sslmode={canonical}")),
+                // 透传保持**原始百分号编码**(只 trim + 转小写):canonical 是解码后的值,
+                // 拼回 URL 会把值里的 %26/%3D/%23 还原成 &/=/#——等于往连接串注入
+                // hostaddr 等参数(绕过上面 host/hostaddr/port 的剔除)或重新引入
+                // fragment 截断。编码形态交给下游 tokio 解码后以 invalid sslmode 报错。
+                _ => parts.push(format!("sslmode={}", raw_value.trim().to_ascii_lowercase())),
             }
         } else if key.eq_ignore_ascii_case("host")
             || key.eq_ignore_ascii_case("hostaddr")
@@ -3696,12 +3701,6 @@ mod tests {
         assert_eq!(config.connection_url(), "postgres://root:secret@10.1.2.3:2883/%20analytics%20?sslmode=prefer");
     }
 
-    /// Spanner keeps the full resource path in `database`. Its URL is display-only (the
-    /// agent builds the real JDBC URL), so the separators and the RFC 3986 unreserved
-    /// characters must stay literal instead of being mangled into
-    /// `projects%2Fmy%2Dproject%2F…` by the shared `encode_url_part`. Hyphens matter in
-    /// practice: GCP project and instance IDs allow only lowercase letters, digits and
-    /// hyphens. Characters that genuinely need escaping (here a space) still are.
     /// nuwax fork: unix socket host 的连接串形态——query host 表达(tokio-postgres
     /// 原生支持),防回归为 authority 形态(会静默错连 TCP localhost)。
     fn pg_config(host: &str, user: &str, password: &str, db: &str) -> ConnectionConfig {
@@ -3742,7 +3741,10 @@ mod tests {
         let mut cfg = pg_config("/var/run/postgresql", "app", "", "appdb");
         cfg.url_params = Some("SSLMode=require&connect_timeout=5".into());
         let url = cfg.connection_url_with_host("/var/run/postgresql", 5432);
-        assert_eq!(url, "postgres://app@/appdb?connect_timeout=5&sslmode=disable&host=%2Fvar%2Frun%2Fpostgresql&port=5432");
+        assert_eq!(
+            url,
+            "postgres://app@/appdb?connect_timeout=5&sslmode=disable&host=%2Fvar%2Frun%2Fpostgresql&port=5432"
+        );
     }
 
     #[test]
@@ -3752,7 +3754,10 @@ mod tests {
         let mut cfg = pg_config("/var/run/postgresql", "app", "", "appdb");
         cfg.url_params = Some("options=-c geqo=on#main".into());
         let url = cfg.connection_url_with_host("/var/run/postgresql", 5432);
-        assert_eq!(url, "postgres://app@/appdb?options=-c geqo=on%23main&sslmode=disable&host=%2Fvar%2Frun%2Fpostgresql&port=5432");
+        assert_eq!(
+            url,
+            "postgres://app@/appdb?options=-c geqo=on%23main&sslmode=disable&host=%2Fvar%2Frun%2Fpostgresql&port=5432"
+        );
     }
 
     #[test]
@@ -3762,7 +3767,10 @@ mod tests {
         let mut cfg = pg_config("/var/run/postgresql", "app", "", "appdb");
         cfg.url_params = Some("sslmode=disable".into());
         let url = cfg.connection_url_with_host("/var/run/postgresql", 5432);
-        assert_eq!(url, "postgres://app@/appdb?sslmode=disable&host=%2Fvar%2Frun%2Fpostgresql&port=5432", "params 与 host 合并");
+        assert_eq!(
+            url, "postgres://app@/appdb?sslmode=disable&host=%2Fvar%2Frun%2Fpostgresql&port=5432",
+            "params 与 host 合并"
+        );
     }
 
     #[test]
@@ -3788,6 +3796,20 @@ mod tests {
         assert_eq!(super::normalize_postgres_url_params("sslmode=", false), "sslmode=prefer");
         assert_eq!(super::normalize_postgres_url_params("sslmode", false), "sslmode=prefer");
         assert_eq!(super::normalize_postgres_url_params("ssl%6Dode=DISABLE", false), "sslmode=disable");
+    }
+
+    #[test]
+    fn postgres_url_params_unknown_sslmode_keeps_percent_encoding() {
+        // 未知值透传保持原始百分号编码(只 trim + 转小写):解码后拼回 URL 会把值里的
+        // %26/%3D/%23 还原成 &/=/#——往连接串注入 hostaddr 等参数(绕过 host/hostaddr/port
+        // 剔除)或重新引入 fragment 截断。下游 tokio-postgres 解码后以 invalid sslmode 报错。
+        assert_eq!(
+            super::normalize_postgres_url_params("sslmode=x%26hostaddr%3D203.0.113.9", false),
+            "sslmode=x%26hostaddr%3d203.0.113.9"
+        );
+        assert_eq!(super::normalize_postgres_url_params("sslmode=x%23y", false), "sslmode=x%23y");
+        // 字面空白照已知值的口径 trim;拼错的 verify-ful 仍原样透传
+        assert_eq!(super::normalize_postgres_url_params("sslmode= verify-ful ", false), "sslmode=verify-ful");
     }
 
     #[test]
@@ -3817,6 +3839,12 @@ mod tests {
         assert_eq!(url, "postgres://app:pw@127.0.0.1:5432/appdb?sslmode=prefer");
     }
 
+    /// Spanner keeps the full resource path in `database`. Its URL is display-only (the
+    /// agent builds the real JDBC URL), so the separators and the RFC 3986 unreserved
+    /// characters must stay literal instead of being mangled into
+    /// `projects%2Fmy%2Dproject%2F…` by the shared `encode_url_part`. Hyphens matter in
+    /// practice: GCP project and instance IDs allow only lowercase letters, digits and
+    /// hyphens. Characters that genuinely need escaping (here a space) still are.
     #[test]
     fn spanner_display_url_keeps_resource_path_separators() {
         let mut config = mysql_config("", "", Some("projects/my-project/instances/my-instance/databases/my db"));
